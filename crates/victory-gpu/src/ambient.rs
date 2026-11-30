@@ -23,6 +23,15 @@
 //! mean of the last seconds, so that turning into a dark corner is not black
 //! at once). No occlusion but the creases'.
 //!
+//! That assumption is the fault that shows as this ("there is
+//! lighting only when a light source is in the camera's view"): a room lit
+//! by one window goes dark and grainy a second after the window leaves the
+//! picture. `VICTORY_AMBIENT_HOLD=<seconds>[,<share>]` ([`hold`], off by
+//! default) holds the light the picture sent out when it sent out the most,
+//! and gives every surface at least a share of it while the picture itself
+//! has less. Ported from our tree (2026-11-30), where at 45 the dark room of
+//! a house stayed lit when its window left the picture.
+//!
 //! With the builder running the title's rays find something and its traced
 //! diffuse light is its own; but while the structures its rays walk are
 //! partly wrong, that light flickers and goes black indoors (walls and
@@ -53,6 +62,8 @@
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
 //! bounds what the air scatters by a multiple of the light around.
+//! `VICTORY_AMBIENT_ALPHA` ([`probes`], off by default) bounds the same way
+//! the volume see-through things (the dust motes) take their light from.
 //!
 //! Reflections are traced too, at half the picture's size: rays the
 //! title's screen-space march resolves (`CS_ResolveScreenSpace`) take the
@@ -86,6 +97,11 @@ pub(crate) enum Role {
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
+    /// Filters the light of the see-through layer's probes
+    /// (`indirect_light_probes:CS_SpatialFilterAlpha`): the last program that
+    /// writes the volume particles take their light around from
+    /// ([`probes`]). Ported from our tree (2026-11-30).
+    Probes,
 }
 
 /// The program's part in this, by its name in the container.
@@ -95,6 +111,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Resolve)
     } else if has(b"CS_CacheScreenSpaceRadiance") {
         Some(Role::Radiance)
+    } else if has(b"CS_SpatialFilterAlpha") {
+        Some(Role::Probes)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
     } else if is_miss(container) {
@@ -120,6 +138,13 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where the see-through layer's light is as `CS_SpatialFilterAlpha` writes
+/// it (a volume of 32x16x64 cells, R11G11B10; the fourth entry of the
+/// program's own table in the recorded frame `pic8`, slots 207:1000; the
+/// entry before it is the volume of directions, RGBA8). Ported from our tree
+/// (2026-11-30); the place is the translated table's, to be checked once
+/// against upstream's translation (`--slots 207:1000` on a replay).
+pub(crate) const PROBES: (u8, u32) = (1, 24);
 /// Where the miss program writes the reflected light (R11G11B10, half the
 /// picture's size) and where it reads the depth it is given (a 32-bit depth
 /// of the picture's size).
@@ -160,8 +185,22 @@ pub(crate) fn on(role: Role) -> bool {
     if set == Set::Off && specular().is_none() {
         return false;
     }
+    if !asked(role, probes().multiple) {
+        return false;
+    }
     let builder = crate::pipeline::builder_runs();
     runs(role, true, matches!(set, Set::Estimate(_)), builder, builder && band_now().is_some())
+}
+
+/// Whether a role that has a switch of its own is asked for: the probes'
+/// ([`Role::Probes`]) only with `VICTORY_AMBIENT_ALPHA`'s `multiple` above 0
+/// (ported from our tree, 2026-11-30, where the gate sat in [`after`] only).
+/// Asked here, before `draw.rs` looks up the tables: unasked, the title's
+/// `CS_SpatialFilterAlpha` goes on exactly as upstream has it, and a place
+/// that does not fit its tables does not spend the once-only warnings the
+/// other roles share. Every other role: yes.
+fn asked(role: Role, alpha: f32) -> bool {
+    role != Role::Probes || alpha > 0.0
 }
 
 /// [`on`] from what it depends on: `any` stand-in set, the diffuse one an
@@ -301,6 +340,136 @@ fn air() -> f32 {
     })
 }
 
+/// A bound on light the title has, as `<multiple>[,<floor>]` says it: a
+/// multiple of the light around, and a floor the bound never goes under, in
+/// the units of the image bounded (0: none). Ported from our tree
+/// (2026-11-30), where `VICTORY_AMBIENT_AIR` and `VICTORY_AMBIENT_MOST` took
+/// it too; here only [`probes`] does (upstream's [`air`] has no floor).
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Bound {
+    multiple: f32,
+    floor: f32,
+}
+
+/// `<multiple>[,<floor>]`; `unset` is the multiple where none is given (or
+/// one that is no number, or negative). The floor is 0 where none is given.
+fn parse_bound(set: &str, unset: f32) -> Bound {
+    let mut parts = set.split(',').map(|t| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0));
+    let multiple = parts.next().flatten().unwrap_or(unset);
+    let floor = parts.next().flatten().unwrap_or(0.0);
+    Bound { multiple, floor }
+}
+
+/// The most light around the see-through layer's probes hold, as a multiple
+/// of the light around the stand-in knows
+/// (`VICTORY_AMBIENT_ALPHA=<multiple>[,<floor>]`; unset or 0, the default:
+/// what the title has, bit for bit).
+///
+/// The title lights see-through things (particles through their light atlas,
+/// `ptfx_CS_lightAtlas_NonLocalLights_Sprite`) from a volume of 32x16x64 cells
+/// before the camera, which its probes fill by rays. Without the structures
+/// every ray finds the sky, so the volume holds the sky's light indoors too
+/// (a house by day, recorded frame `pic8`: 20, 28, 35 in the mean,
+/// where the room's surfaces send out 0.01 to 0.1), and each dust mote in a
+/// room is a white speck. Bounded right after the last program that writes
+/// the volume ([`Role::Probes`]) by the air's pass (`clear_air`): to a
+/// multiple of the room's light near the camera, of what the picture shows in
+/// that direction far from it. Out of doors the light around is the sky's
+/// and the bound does not bite.
+///
+/// Ported from our tree (2026-11-30), measured there in a house interior:
+/// specks standing more than 12 levels above their ground fell from 79 a
+/// saved frame to 9 at 2 and to 1-8 at 5 and 10,
+/// none above 35; the frame's time unchanged (37.2 ms against 37.8). Not
+/// looked at: particles out of doors. With the structure builder running
+/// this never runs ([`runs`]).
+fn probes() -> Bound {
+    static SET: OnceLock<Bound> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = parse_bound(&std::env::var("VICTORY_AMBIENT_ALPHA").unwrap_or_default(), 0.0);
+        if set.multiple > 0.0 {
+            tracing::info!(
+                multiple = set.multiple,
+                floor = set.floor,
+                "the stand-in bounds the light around see-through things (particles) by this multiple of the light around, and never under this floor (VICTORY_AMBIENT_ALPHA)"
+            );
+        }
+        set
+    })
+}
+
+/// `VICTORY_AMBIENT_HOLD=<seconds>[,<share>]` (unset or 0, the default:
+/// nothing is held, the picture bit for bit as without it): the stand-in
+/// holds the light the picture sent out when it sent out the most (its mean
+/// over the whole picture), and every surface gets at least `share` of it
+/// (0.7 where none is given) while the estimate from what is on screen now is
+/// less. What is held falls to a third in `seconds`.
+///
+/// Why. The estimate is made of what the screen shows. A room lit by one
+/// window is lit while the window is in the picture and dark a second after
+/// it has left (the slow mean follows in 25 frames and counts for a fifth),
+/// though the window lights the room all the same. The picture's own mean
+/// while its source was in view is the nearest thing to that light the
+/// stand-in has.
+///
+/// What it does not know is where the camera is, so three rules stand in
+/// for that: time takes what is held away (`seconds`); a cut, by which most
+/// of the picture's cells lie at another depth than a frame before, takes
+/// all of it at once; and light taken out of doors (four tenths of the
+/// picture far away) goes within a second in a room (under a twelfth far
+/// away). What is left to go wrong: a dark room entered from a lit one
+/// keeps the lit one's light for `seconds`.
+///
+/// Ported from our tree (2026-11-30), where at 45 the dark room of the
+/// house stayed lit when its window left the picture (run pic7, the
+/// view away from the windows: brightness 75 against 60 without). Only
+/// without rays: with the structure builder running (`VICTORY_AMBIENT_RT`'s
+/// band) nothing is held ([`extra_words`]); whether it should be is not
+/// decided. And only with the estimate (`VICTORY_AMBIENT=<share>`),
+/// whose resolve places the cells from the scene's depth every frame.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Hold {
+    seconds: f32,
+    share: f32,
+}
+
+fn parse_hold(set: &str) -> Option<Hold> {
+    let mut parts = set.split(',').map(|t| t.trim().parse::<f32>().ok().filter(|v| v.is_finite()));
+    let seconds = parts.next().flatten().filter(|v| *v > 0.0)?;
+    let share = parts.next().flatten().filter(|v| *v > 0.0).unwrap_or(0.7).min(4.0);
+    Some(Hold { seconds, share })
+}
+
+fn hold() -> Option<Hold> {
+    static SET: OnceLock<Option<Hold>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = parse_hold(&std::env::var("VICTORY_AMBIENT_HOLD").unwrap_or_default());
+        if let Some(Hold { seconds, share }) = set {
+            tracing::info!(
+                seconds,
+                share,
+                "the stand-in holds the light the picture sent out while its source was in view (VICTORY_AMBIENT_HOLD)"
+            );
+        }
+        set
+    })
+}
+
+/// What is left of the light held since the keep before this one: a third
+/// after `seconds`, by the clock (frames are not of one length).
+fn hold_left(seconds: f32) -> f32 {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    let since = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
+    let passed = since.map_or(0.0, |was| now.duration_since(was).as_secs_f32());
+    left_after(passed, seconds)
+}
+
+/// See [`hold_left`]; a pause (a menu, a load) counts for half a second.
+fn left_after(passed: f32, seconds: f32) -> f32 {
+    (-passed.clamp(0.0, 0.5) / seconds.max(1e-3)).exp()
+}
+
 /// Opt-in chromatic probe-garbage scrub (`VICTORY_AMBIENT_CHROMA_SCRUB=1`; off
 /// by default): drops acid-green and electric-cyan spikes left by unbuilt or
 /// stale screen probes on thin foliage edges while preserving neutral daylight,
@@ -331,24 +500,35 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
 #define PX 160
 #define PY 90
+// After `least`: of the light held (VICTORY_AMBIENT_HOLD) what is left of it
+// a frame on and the share of it every surface has at least (0: nothing is
+// held), then the floor the volume's bound never goes under (the probes'
+// volume, VICTORY_AMBIENT_ALPHA; 0: none, as for the air).
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
     uint chroma_scrub;
     float least;
+    float hold; float hold_share;
+    float air_floor;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are, from SHARES on the share of the title's own
 // light at each of the 25 places of a cell the keep reads (x; y: written).
 #define SHARES (2 * CELLS + 1)
+// Behind those (VICTORY_AMBIENT_HOLD): the light held (the most the picture
+// sent out, less what time took), how much of the picture was far away when
+// it was taken, and from DEPTHS on how far each cell was a frame ago.
+#define HELD (SHARES + 25 * CELLS)
+#define DEPTHS (HELD + 2)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -390,6 +570,37 @@ void mean() {
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    if (hold_share > 0.0) {
+        // How much of the picture is somewhere else than a frame ago, and
+        // how much of it is far away (the sky, the end of a street).
+        uint had = 0, moved = 0, far = 0;
+        for (uint j = 0; j < CELLS; j++) {
+            float z = cells[CELLS + 1 + j].z;
+            float before = cells[DEPTHS + j].x;
+            if (before > 0.0) {
+                had++;
+                if (abs(z - before) > 0.3 * min(z, before)) moved++;
+            }
+            if (z >= 200.0) far++;
+            cells[DEPTHS + j] = float4(z, 0.0, 0.0, 0.0);
+        }
+        float far_now = float(far) / CELLS;
+        float4 held = cells[HELD];
+        float far_then = cells[HELD + 1].x;
+        // A cut (most of the picture is another place): nothing of the
+        // place before is held.
+        bool cut = had > 0 && moved * 10 > had * 7;
+        // Taken out of doors, and this is a room: the daylight is not the
+        // room's, and goes within a second.
+        bool indoors = far_then > 0.4 && far_now < 0.08;
+        float3 left = held.a > 0.0 && !cut ? held.rgb * (indoors ? min(hold, 0.85) : hold) : 0.0;
+        if (dot(now, LUMA) >= dot(left, LUMA)) {
+            cells[HELD] = float4(now, 1.0);
+            cells[HELD + 1] = float4(far_now, 0.0, 0.0, 0.0);
+        } else {
+            cells[HELD] = float4(left, 1.0);
+        }
+    }
 }
 #endif
 
@@ -451,7 +662,13 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    // The room as the last seconds showed it, or as it was while its light
+    // was in view (`hold_share`, VICTORY_AMBIENT_HOLD).
+    float around = dot(cells[CELLS].rgb, LUMA);
+    if (hold_share > 0.0) around = max(around, hold_share * dot(cells[HELD].rgb, LUMA));
+    float cap = air * lerp(around, dot(seen_there, LUMA), far);
+    // Never under the floor (the probes' volume, VICTORY_AMBIENT_ALPHA).
+    if (air_floor > 0.0) cap = max(cap, air_floor);
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -504,7 +721,13 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    found = lerp(found, cells[CELLS].rgb, 0.2);
+    // As in `raise`: no less than the share of the light held.
+    if (hold_share > 0.0) {
+        float3 kept = hold_share * cells[HELD].rgb;
+        if (dot(kept, LUMA) > dot(found, LUMA)) found = kept;
+    }
+    found = found * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
@@ -615,7 +838,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = lerp(found, cells[CELLS].rgb, 0.2);
+    // The light the picture sent out while its source was in view, where
+    // this view has less (`VICTORY_AMBIENT_HOLD`): the window behind the
+    // camera still lights the room. Even, as it has no direction.
+    if (hold_share > 0.0) {
+        float3 kept = hold_share * cells[HELD].rgb;
+        if (dot(kept, LUMA) > dot(found, LUMA)) found = kept;
+    }
+    found = found * level * open;
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
     was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
@@ -662,14 +893,24 @@ void raise(uint3 at : SV_DispatchThreadID) {
 "#;
 
 /// The passes' root constants (the `Set` cbuffer of [`SOURCE`]), and the
-/// places in them of the band's top and floor (`most`, `least`).
-const WORDS: usize = 14;
+/// places in them of the band's top and floor (`most`, `least`), of the
+/// light held (`hold`, `hold_share`: [`hold`]) and of the volume bound's
+/// floor (`air_floor`: [`probes`]). The last three were ported from our tree
+/// (2026-11-30), where they were words 14, 15 and 13; upstream's 12 and 13
+/// are the chroma scrub and `least`, so they go after them.
+const WORDS: usize = 17;
 const MOST: usize = 9;
 const LEAST: usize = 13;
+const HOLD: usize = 14;
+const HOLD_SHARE: usize = 15;
+const AIR_FLOOR: usize = 16;
 
-/// Bytes of the cells' buffer and of the points'.
+/// Bytes of the cells' buffer and of the points' (the cells: their light,
+/// the slow mean, where they are, the shares of `once`, then, appended at
+/// the end so that the places `crate::mirror` reads stay where they were,
+/// the light held and what it was taken with, and their depths a frame ago).
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 2 + CELLS) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
@@ -906,6 +1147,10 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Dispatches of `CS_SpatialFilterAlpha` whose volume the stand-in bounded
+/// ([`probes`]), for its line (the first three are said, with this count).
+static PROBES_BOUNDED: AtomicU64 = AtomicU64::new(0);
+
 /// Whether the points have been gathered once (by either stand-in): what
 /// [`without_depth`] may read of them.
 static GATHERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1095,6 +1340,43 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     true
 }
 
+/// The words of the two switches ported from our tree (2026-11-30) that
+/// [`after`] writes over its own: word 10 (the volume's multiple), [`HOLD`],
+/// [`HOLD_SHARE`] and [`AIR_FLOOR`]. Apart from [`after`] so that a test
+/// holds them to what makes "unset is upstream" and "off with rays" true.
+///
+/// - Word 10 is `air` (upstream's `VICTORY_AMBIENT_AIR`) for every role but
+///   [`Role::Probes`], which takes `probes`' multiple; [`AIR_FLOOR`] is that
+///   floor for the probes and 0 for all else, so the air's bound is
+///   upstream's.
+/// - The hold ([`Hold`]) only where the diffuse estimate runs (`diffuse`:
+///   `VICTORY_AMBIENT=<share>`) and the structure builder does not: with the
+///   estimate the resolve places the cells from the scene's depth every frame
+///   before the keep reads them, after the miss program has placed them from
+///   its own depth, so the cut and daylight rules always compare one depth
+///   (without the estimate, `VICTORY_AMBIENT_SPECULAR` alone, only the miss
+///   program would place them). Unset, or not so: a share of 0, and the
+///   passes hold nothing.
+/// - What is held loses to time once a frame, where the frame's light is kept
+///   ([`Role::Radiance`]): `left` (the clock, [`hold_left`]) is asked for
+///   that role only, and is 1 for the others.
+fn extra_words(
+    role: Role,
+    diffuse: bool,
+    builder: bool,
+    hold: Option<Hold>,
+    probes: Bound,
+    air: f32,
+    left: impl FnOnce(f32) -> f32,
+) -> [(usize, u32); 4] {
+    let (kept, share) = match hold {
+        Some(h) if diffuse && !builder => (if role == Role::Radiance { left(h.seconds) } else { 1.0 }, h.share),
+        _ => (1.0, 0.0),
+    };
+    let (multiple, floor) = if role == Role::Probes { (probes.multiple, probes.floor) } else { (air, 0.0) };
+    [(10, multiple.to_bits()), (HOLD, kept.to_bits()), (HOLD_SHARE, share.to_bits()), (AIR_FLOOR, floor.to_bits())]
+}
+
 /// After the title's program of that role, in `list` with the program's view
 /// heap set. Replaces the list's compute root signature and pipeline; false
 /// if it recorded nothing.
@@ -1123,6 +1405,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
+    if role == Role::Probes && (constant > 0.0 || probes().multiple == 0.0) {
+        return false;
+    }
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -1144,10 +1429,27 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
     words[MOST] = most.to_bits();
-    words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
+    let diffuse = matches!(set(), Set::Estimate(_));
+    for (at, word) in extra_words(role, diffuse, crate::pipeline::builder_runs(), hold(), probes(), air(), hold_left) {
+        words[at] = word;
+    }
+    if role == Role::Probes {
+        let Bound { multiple, floor } = probes();
+        let bounded = PROBES_BOUNDED.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+        if bounded <= 3 {
+            tracing::info!(
+                bounded,
+                size = ?views.size,
+                slices = views.slices,
+                multiple,
+                floor,
+                "a stand-in bounds the see-through layer's light volume after CS_SpatialFilterAlpha (VICTORY_AMBIENT_ALPHA; the first three dispatches)"
+            );
+        }
+    }
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1171,7 +1473,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air | Role::Probes => {
+                run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2));
+            }
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
@@ -1396,7 +1700,7 @@ mod tests {
     /// the title's reflections and air stay its own.
     #[test]
     fn what_runs_with_rays() {
-        let all = [Role::Resolve, Role::Radiance, Role::Air, Role::Miss];
+        let all = [Role::Resolve, Role::Radiance, Role::Air, Role::Miss, Role::Probes];
         for role in all {
             for estimate in [false, true] {
                 assert!(runs(role, true, estimate, false, false), "{role:?} without rays");
@@ -1410,6 +1714,61 @@ mod tests {
         assert!(runs(Role::Radiance, true, true, true, true));
         assert!(!runs(Role::Air, true, true, true, true));
         assert!(!runs(Role::Miss, true, true, true, true));
+        // The probes' bound (`VICTORY_AMBIENT_ALPHA`) is for frames without rays only.
+        assert!(!runs(Role::Probes, true, true, true, true));
+    }
+
+    /// The probes' role is asked for only with `VICTORY_AMBIENT_ALPHA` above
+    /// 0 ([`asked`]), so unset it never reaches `draw.rs`'s table lookups;
+    /// the other roles are not touched by it.
+    #[test]
+    fn the_probes_only_when_asked() {
+        assert!(!asked(Role::Probes, 0.0));
+        assert!(asked(Role::Probes, 10.0));
+        for role in [Role::Resolve, Role::Radiance, Role::Air, Role::Miss] {
+            assert!(asked(role, 0.0), "{role:?}");
+            assert!(asked(role, 10.0), "{role:?}");
+        }
+    }
+
+    /// What [`after`] writes for the two switches ([`extra_words`]): the air
+    /// keeps upstream's bound and no floor, the probes take theirs, the hold
+    /// only with the estimate and without the builder, and the clock only on
+    /// the keep.
+    #[test]
+    fn the_extra_words() {
+        let at = |words: [(usize, u32); 4], i: usize| {
+            f32::from_bits(words.iter().find(|(w, _)| *w == i).expect("the word").1)
+        };
+        let hold = Some(Hold { seconds: 45.0, share: 0.7 });
+        let probes = Bound { multiple: 10.0, floor: 0.02 };
+        let all = [Role::Resolve, Role::Radiance, Role::Air, Role::Miss, Role::Probes];
+        for role in all {
+            // Unset: upstream's air in word 10, nothing held, no floor; the clock not asked.
+            let unset = extra_words(role, true, false, None, Bound { multiple: 0.0, floor: 0.0 }, 3.0, |_| panic!("the clock"));
+            if role != Role::Probes {
+                assert_eq!(at(unset, 10), 3.0, "{role:?}");
+            }
+            assert_eq!((at(unset, HOLD), at(unset, HOLD_SHARE), at(unset, AIR_FLOOR)), (1.0, 0.0, 0.0), "{role:?}");
+            // With the builder, or without the estimate: nothing held, the clock not asked.
+            for (diffuse, builder) in [(true, true), (false, false), (false, true)] {
+                let w = extra_words(role, diffuse, builder, hold, probes, 3.0, |_| panic!("the clock"));
+                assert_eq!((at(w, HOLD), at(w, HOLD_SHARE)), (1.0, 0.0), "{role:?} {diffuse} {builder}");
+            }
+            // Held: the clock on the keep only.
+            let mut calls = 0;
+            let w = extra_words(role, true, false, hold, probes, 3.0, |s| {
+                calls += 1;
+                assert_eq!(s, 45.0);
+                0.5
+            });
+            assert_eq!(calls, usize::from(role == Role::Radiance), "{role:?}");
+            let left = if role == Role::Radiance { 0.5 } else { 1.0 };
+            assert_eq!((at(w, HOLD), at(w, HOLD_SHARE)), (left, 0.7), "{role:?}");
+            // The volume's bound: the probes' for the probes, upstream's air (no floor) else.
+            let (multiple, floor) = if role == Role::Probes { (10.0, 0.02) } else { (3.0, 0.0) };
+            assert_eq!((at(w, 10), at(w, AIR_FLOOR)), (multiple, floor), "{role:?}");
+        }
     }
 
     /// The root signature, the cbuffer and the words written agree, and the
@@ -1424,6 +1783,45 @@ mod tests {
             block.split(';').map(str::trim).filter(|d| !d.is_empty()).map(|d| d.rsplit(' ').next().unwrap_or(d)).collect();
         assert_eq!(names.len(), WORDS, "{names:?}");
         assert_eq!((names[MOST], names[LEAST]), ("most", "least"), "{names:?}");
+        assert_eq!(
+            (names[HOLD], names[HOLD_SHARE], names[AIR_FLOOR]),
+            ("hold", "hold_share", "air_floor"),
+            "{names:?}"
+        );
+        // The cells held go after those `crate::mirror` reads.
+        assert!(SOURCE.contains("#define HELD (SHARES + 25 * CELLS)"));
+        assert_eq!(CELL_BYTES, ((2 * CELLS + 1 + 25 * CELLS) + 2 + CELLS) * 16);
+    }
+
+    /// `VICTORY_AMBIENT_HOLD` (ported from our tree, 2026-11-30).
+    #[test]
+    fn hold_settings() {
+        assert_eq!(parse_hold(""), None);
+        assert_eq!(parse_hold("0"), None);
+        assert_eq!(parse_hold("-3"), None);
+        assert_eq!(parse_hold("x"), None);
+        assert_eq!(parse_hold("45"), Some(Hold { seconds: 45.0, share: 0.7 }));
+        assert_eq!(parse_hold(" 20 , 0.5 "), Some(Hold { seconds: 20.0, share: 0.5 }));
+        assert_eq!(parse_hold("20,0"), Some(Hold { seconds: 20.0, share: 0.7 }));
+        assert_eq!(parse_hold("20,9"), Some(Hold { seconds: 20.0, share: 4.0 }));
+        // A third after its seconds, by the clock; a pause counts for half a second.
+        assert!((left_after(45.0, 45.0) - (-0.5f32 / 45.0).exp()).abs() < 1e-6);
+        assert!((left_after(0.033, 45.0).powf(45.0 / 0.033) - (-1.0f32).exp()).abs() < 1e-3);
+        assert_eq!(left_after(0.0, 45.0), 1.0);
+        assert_eq!(left_after(-1.0, 45.0), 1.0);
+    }
+
+    /// `VICTORY_AMBIENT_ALPHA` (ported from our tree, 2026-11-30): unset is
+    /// no bound, so the probes' volume stays the title's.
+    #[test]
+    fn alpha_settings() {
+        let bound = |multiple, floor| Bound { multiple, floor };
+        assert_eq!(parse_bound("", 0.0), bound(0.0, 0.0));
+        assert_eq!(parse_bound("off", 0.0), bound(0.0, 0.0));
+        assert_eq!(parse_bound("10", 0.0), bound(10.0, 0.0));
+        assert_eq!(parse_bound("10, 0.02", 0.0), bound(10.0, 0.02));
+        assert_eq!(parse_bound("-1,-1", 0.0), bound(0.0, 0.0));
+        assert_eq!(parse_bound("nan,inf", 0.0), bound(0.0, 0.0));
     }
 
     #[test]
@@ -1431,6 +1829,11 @@ mod tests {
         assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
+        // The see-through layer's filter, and not the other filters of the probes.
+        assert_eq!(role(b"indirect_light_probes:CS_SpatialFilterAlpha_08e7839f_Wrapped"), Some(Role::Probes));
+        assert_eq!(role(b"indirect_light_probes:CS_VarianceFilterAlpha_1a2b3c4d"), None);
+        assert_eq!(role(b"indirect_light_probes:CS_IrradianceCache_SpatialFilter_1a2b3c4d"), None);
+        assert_eq!(role(b"sr_denoising:CS_SpatialFilter_1a2b3c4d"), None);
         assert_eq!(role(b"CS_TemporalResolve"), None);
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
@@ -1502,6 +1905,292 @@ mod tests {
             return;
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+    }
+
+    /// The light held (`VICTORY_AMBIENT_HOLD`) and the volume bound's floor
+    /// (`VICTORY_AMBIENT_ALPHA`), run on the software adapter: the keep's
+    /// mean holds the brightest picture's light, keeps it when the picture
+    /// goes dark, lets time take it, drops it on a cut and cuts daylight
+    /// taken indoors; the raise gives a dark picture the share of it; the
+    /// air's pass bounds a volume by its multiple, never under the floor,
+    /// and by the light held. With a share of 0 nothing of it is written or
+    /// read. Ported from our tree (2026-11-30), where the same rules were
+    /// checked on the card through `record()`; upstream's `after()` records
+    /// in place, so the passes are dispatched here as it dispatches them.
+    #[test]
+    fn the_light_held_and_the_probes_bound_on_warp() {
+        use crate::host::transition;
+        use crate::indirect::tests::WarpHarness;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
+        };
+
+        fn run(gpu: &mut WarpHarness, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+            record(&gpu.list);
+            gpu.submit_and_wait();
+        }
+
+        let Some(mut gpu) = WarpHarness::new() else {
+            eprintln!("no D3D12 WARP device; skipped");
+            return;
+        };
+        let pass = make(&gpu.device, |bytes| Some(gpu.default_uav(bytes))).expect("the passes");
+        // The cells and points as the passes read them, mapped here.
+        let (_cells, cells_at, cells_gpu) = gpu.shared_buffer(CELL_BYTES);
+        let (_points, points_at, points_gpu) = gpu.shared_buffer(POINT_BYTES);
+        let (zeros, zeros_at, _) = gpu.shared_buffer(512);
+        let (depth_src, depth_at, _) = gpu.shared_buffer(512);
+        let (volume_src, volume_at, _) = gpu.shared_buffer(512);
+        let (back, back_at, _) = gpu.shared_buffer(512);
+        let held = 2 * CELLS + 1 + 25 * CELLS;
+        let depths = held + 2;
+        // SAFETY: mapped buffers of the sizes asked for.
+        unsafe {
+            std::ptr::write_bytes(cells_at, 0, CELL_BYTES as usize);
+            std::ptr::write_bytes(points_at, 0, POINT_BYTES as usize);
+            std::ptr::write_bytes(zeros_at, 0, 512);
+            for i in 0..128 {
+                // The depth: 0.1, a point a metre away (`near` 0.1). The
+                // volume: 10 in every channel.
+                depth_at.cast::<f32>().add(i).write(0.1);
+                volume_at.cast::<f32>().add(i).write(10.0);
+            }
+        }
+        let cell = |i: u64| -> *mut [f32; 4] {
+            assert!(i < CELL_BYTES / 16);
+            // SAFETY: inside the mapped cells (checked above).
+            unsafe { cells_at.cast::<[f32; 4]>().add(i as usize) }
+        };
+        // SAFETY (both): a cell of the mapped buffer, read or written while
+        // no list is on the adapter.
+        let get = |i: u64| unsafe { cell(i).read() };
+        let put = |i: u64, v: [f32; 4]| unsafe { cell(i).write(v) };
+        // Every cell sends out `light` and lies `z` metres away.
+        let picture = |light: f32, z: f32| {
+            for i in 0..CELLS {
+                put(i, [light, light, light, 1.0]);
+                put(CELLS + 1 + i, [0.0, 0.0, z, z * z]);
+            }
+        };
+        let texture = |dimension, width: u64, depth: u16, format: DXGI_FORMAT| -> ID3D12Resource {
+            let mut made: Option<ID3D12Resource> = None;
+            let flags = if format == DXGI_FORMAT_R32_FLOAT {
+                D3D12_RESOURCE_FLAG_NONE
+            } else {
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+            };
+            // SAFETY: plain creation of a small texture.
+            unsafe {
+                gpu.device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: dimension,
+                        Width: width,
+                        Height: 1,
+                        DepthOrArraySize: depth,
+                        MipLevels: 1,
+                        Format: format,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Flags: flags,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut made,
+                )
+            }
+            .expect("a texture");
+            made.expect("a texture")
+        };
+        let depth = texture(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 8, 1, DXGI_FORMAT_R32_FLOAT);
+        let light = texture(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 8, 1, DXGI_FORMAT_R32_UINT);
+        let volume = texture(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 4, 2, DXGI_FORMAT_R32G32B32A32_FLOAT);
+        // SAFETY: plain heap creation; views of live textures in its slots.
+        let (heap, step) = unsafe {
+            let heap: ID3D12DescriptorHeap = gpu
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 3,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .expect("a heap");
+            let step = gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let cpu = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + i * step };
+            gpu.device.CreateShaderResourceView(&depth, None, cpu(0));
+            gpu.device.CreateUnorderedAccessView(&light, None::<&ID3D12Resource>, None, cpu(1));
+            gpu.device.CreateUnorderedAccessView(&volume, None::<&ID3D12Resource>, None, cpu(2));
+            (heap, step)
+        };
+        let slot = |i: u64| D3D12_GPU_DESCRIPTOR_HANDLE {
+            // SAFETY: a live shader-visible heap.
+            ptr: unsafe { heap.GetGPUDescriptorHandleForHeapStart() }.ptr + i * step as u64,
+        };
+        let placed = |r: &ID3D12Resource, format: DXGI_FORMAT, width: u32, depth: u32| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: the interface pointer is copied without a reference; `r` outlives the copy.
+            pResource: unsafe { std::mem::transmute_copy(r) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: width, Height: 1, Depth: depth, RowPitch: 256 },
+                },
+            },
+        };
+        let whole = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(r) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let (copy_to, copy_from, written, read) = (
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        // SAFETY: an open list; the depth texture in the copy state it was made in.
+        run(&mut gpu, |l| unsafe {
+            l.CopyTextureRegion(&whole(&depth), 0, 0, 0, &placed(&depth_src, DXGI_FORMAT_R32_FLOAT, 8, 1), None);
+            crate::barstat::rb(l, &[transition(&depth, copy_to, read)]);
+        });
+        // The words as `after` writes them: the share of the estimate 1, no
+        // creases, a picture of 8x1, the slow mean following at once.
+        let words = |share: f32, hold: f32, air: f32, floor: f32| -> [u32; WORDS] {
+            let mut w = [0u32; WORDS];
+            let floats =
+                [(0, 1.0f32), (3, 0.6), (4, 0.1), (5, 0.45), (8, 1.0), (MOST, 4.0), (10, air), (LEAST, 1.0)];
+            for (at, v) in floats.into_iter().chain([(HOLD, hold), (HOLD_SHARE, share), (AIR_FLOOR, floor)]) {
+                w[at] = v.to_bits();
+            }
+            w[6] = 8;
+            w[7] = 1;
+            w
+        };
+        // SAFETY (all three): an open list with the passes' root signature
+        // and these views; textures in the states their uses need, and back
+        // in the copy state after.
+        let bind = |l: &ID3D12GraphicsCommandList, w: &[u32; WORDS], image: u64| unsafe {
+            l.SetDescriptorHeaps(&[Some(heap.clone())]);
+            l.SetComputeRootSignature(&pass.root);
+            l.SetComputeRoot32BitConstants(0, WORDS as u32, w.as_ptr().cast(), 0);
+            l.SetComputeRootDescriptorTable(1, slot(0));
+            l.SetComputeRootDescriptorTable(2, slot(image));
+            l.SetComputeRootUnorderedAccessView(3, cells_gpu);
+            l.SetComputeRootUnorderedAccessView(4, points_gpu);
+        };
+        let mean = |gpu: &mut WarpHarness, w: [u32; WORDS]| {
+            run(gpu, |l| unsafe {
+                bind(l, &w, 1);
+                l.SetPipelineState(&pass.mean);
+                l.Dispatch(1, 1, 1);
+            });
+        };
+        // The light the raise leaves at the first texel, from no light of the
+        // title's and no points around (only the mean and what is held).
+        let raise = |gpu: &mut WarpHarness, w: [u32; WORDS]| -> f32 {
+            run(gpu, |l| unsafe {
+                l.CopyTextureRegion(&whole(&light), 0, 0, 0, &placed(&zeros, DXGI_FORMAT_R32_UINT, 8, 1), None);
+                crate::barstat::rb(l, &[transition(&light, copy_to, written)]);
+                bind(l, &w, 1);
+                l.SetPipelineState(&pass.raise);
+                l.Dispatch(1, 1, 1);
+                crate::barstat::rb(l, &[transition(&light, written, copy_from)]);
+                l.CopyTextureRegion(&placed(&back, DXGI_FORMAT_R32_UINT, 8, 1), 0, 0, 0, &whole(&light), None);
+                crate::barstat::rb(l, &[transition(&light, copy_from, copy_to)]);
+            });
+            // SAFETY: the mapped read-back, filled by the list above.
+            let [r, g, b] = unpack_rgb9e5(unsafe { back_at.cast::<u32>().read() });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        // The first texel of the volume after the air's pass.
+        let air = |gpu: &mut WarpHarness, w: [u32; WORDS]| -> f32 {
+            run(gpu, |l| unsafe {
+                l.CopyTextureRegion(&whole(&volume), 0, 0, 0, &placed(&volume_src, DXGI_FORMAT_R32G32B32A32_FLOAT, 4, 2), None);
+                crate::barstat::rb(l, &[transition(&volume, copy_to, written)]);
+                bind(l, &w, 2);
+                l.SetPipelineState(&pass.air);
+                l.Dispatch(1, 1, 1);
+                crate::barstat::rb(l, &[transition(&volume, written, copy_from)]);
+                l.CopyTextureRegion(
+                    &placed(&back, DXGI_FORMAT_R32G32B32A32_FLOAT, 4, 2),
+                    0,
+                    0,
+                    0,
+                    &whole(&volume),
+                    None,
+                );
+                crate::barstat::rb(l, &[transition(&volume, copy_from, copy_to)]);
+            });
+            // SAFETY: the mapped read-back, filled by the list above.
+            unsafe { back_at.cast::<f32>().read() }
+        };
+        let near = |a: f32, b: f32| (a - b).abs() <= 0.02 * b.abs() + 1e-4;
+
+        // No hold (a share of 0, as when the switch is unset): the cells
+        // behind the shares are neither written nor read, and a dark picture
+        // is dark.
+        picture(2.0, 2.0);
+        mean(&mut gpu, words(0.0, 1.0, 0.0, 0.0));
+        assert_eq!((get(held), get(held + 1), get(depths)), ([0.0; 4], [0.0; 4], [0.0; 4]), "nothing held");
+        picture(0.0, 2.0);
+        mean(&mut gpu, words(0.0, 1.0, 0.0, 0.0));
+        let dark = raise(&mut gpu, words(0.0, 1.0, 0.0, 0.0));
+        assert!(dark < 1e-4, "dark, no hold: {dark}");
+
+        // Held: a lit picture (a wall two metres away), then a dark one of
+        // the same place; the raise gives it the share of what was held.
+        picture(2.0, 2.0);
+        mean(&mut gpu, words(0.7, 1.0, 0.0, 0.0));
+        assert!(near(get(held)[0], 2.0) && get(held)[3] == 1.0, "held while lit: {:?}", get(held));
+        assert_eq!(get(depths)[0], 2.0, "the depths a frame ago");
+        picture(0.0, 2.0);
+        mean(&mut gpu, words(0.7, 1.0, 0.0, 0.0));
+        assert!(near(get(held)[0], 2.0), "kept while dark: {:?}", get(held));
+        let kept = raise(&mut gpu, words(0.7, 1.0, 0.0, 0.0));
+        assert!(near(kept, 1.4), "the share of what is held: {kept}");
+        // The same cells without the share: the raise reads nothing held.
+        let unread = raise(&mut gpu, words(0.0, 1.0, 0.0, 0.0));
+        assert!(unread < 1e-4, "held but no share: {unread}");
+        // Time takes it: half of it left a frame on.
+        mean(&mut gpu, words(0.7, 0.5, 0.0, 0.0));
+        assert!(near(get(held)[0], 1.0), "half left: {:?}", get(held));
+        // A cut (everything half a metre away): nothing of it is held.
+        picture(0.0, 0.5);
+        mean(&mut gpu, words(0.7, 1.0, 0.0, 0.0));
+        assert_eq!(get(held)[0], 0.0, "after a cut: {:?}", get(held));
+        let cut = raise(&mut gpu, words(0.7, 1.0, 0.0, 0.0));
+        assert!(cut < 1e-4, "after a cut: {cut}");
+        // Daylight taken out of doors (everything 210 m away), then a room
+        // (190 m: not a cut, but nothing far): it goes faster than time
+        // alone takes it.
+        for i in 0..CELLS {
+            put(depths + i, [0.0; 4]);
+        }
+        picture(2.0, 210.0);
+        mean(&mut gpu, words(0.7, 1.0, 0.0, 0.0));
+        assert!(near(get(held)[0], 2.0) && near(get(held + 1)[0], 1.0), "taken out of doors: {:?}", get(held));
+        picture(0.0, 190.0);
+        mean(&mut gpu, words(0.7, 1.0, 0.0, 0.0));
+        assert!(near(get(held)[0], 1.7), "daylight indoors: {:?}", get(held));
+
+        // The volume (10 in every channel) bounded by 10 times the light
+        // around (the slow mean 0.01; no points: nothing seen there).
+        put(CELLS, [0.01, 0.01, 0.01, 1.0]);
+        put(held, [1.0, 1.0, 1.0, 1.0]);
+        let bounded = air(&mut gpu, words(0.0, 1.0, 10.0, 0.0));
+        assert!(near(bounded, 0.1), "bounded: {bounded}");
+        // Never under the floor (`VICTORY_AMBIENT_ALPHA=10,0.5`).
+        let floored = air(&mut gpu, words(0.0, 1.0, 10.0, 0.5));
+        assert!(near(floored, 0.5), "the floor: {floored}");
+        // The light held counts as the light around (0.7 of 1).
+        let with_held = air(&mut gpu, words(0.7, 1.0, 10.0, 0.0));
+        assert!(near(with_held, 7.0), "with the light held: {with_held}");
+        // Under the bound: left as it was.
+        let under = air(&mut gpu, words(0.0, 1.0, 10.0, 20.0));
+        assert_eq!(under, 10.0, "under the bound");
     }
 
     fn pack_rgb9e5(c: [f32; 3]) -> u32 {

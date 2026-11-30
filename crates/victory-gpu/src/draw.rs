@@ -4825,7 +4825,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, PROBES, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -4893,6 +4893,9 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Miss => MISS_LIGHT,
+            // The see-through layer's light volume (`VICTORY_AMBIENT_ALPHA`,
+            // ported from our tree 2026-11-30): bounded as the air's is.
+            Role::Probes => PROBES,
         };
         // Variants of the miss program bind the rays' image and the depth at
         // other places of their tables than the one found first (run
@@ -5067,7 +5070,7 @@ impl State {
                 }
                 plain
             }),
-            Role::Radiance | Role::Air => image,
+            Role::Radiance | Role::Air | Role::Probes => image,
         };
         // The rays' image alone, for a miss program whose tables hold no depth
         // of the picture (`crate::ambient::without_depth`).
@@ -5084,7 +5087,14 @@ impl State {
                 })
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
-            once!(?role, "no stand-in for the indirect light: other tables");
+            // The probes' (`VICTORY_AMBIENT_ALPHA`, ported from our tree
+            // 2026-11-30) have once-only lines of their own, so that a place
+            // of theirs that does not fit never silences the other roles'.
+            if role == Role::Probes {
+                once!("no stand-in for the see-through layer's light volume (VICTORY_AMBIENT_ALPHA): other tables");
+            } else {
+                once!(?role, "no stand-in for the indirect light: other tables");
+            }
             // With the image and no depth: the light around, without a
             // direction, if that is asked for.
             let bound = image.is_some_and(|(of, image)| without_depth(&of, image));
@@ -5146,8 +5156,12 @@ impl State {
             }
             _ => (seen.Width, seen.Height) == (of.Width, of.Height),
         };
-        if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
-            once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
+        if of.Format.0 != format || !sizes || volume != matches!(role, Role::Air | Role::Probes) {
+            if role == Role::Probes {
+                once!(format = of.Format.0, "no stand-in for the see-through layer's light volume (VICTORY_AMBIENT_ALPHA): another image");
+            } else {
+                once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
+            }
             // The image is the rays', the depth found is not the picture's.
             if without_depth(&of, image) {
                 crate::ambient::note_miss(MissNote::Bound);
@@ -5158,8 +5172,8 @@ impl State {
             }
             return false;
         }
-        // The depth the pass reads (Resolve and Miss; Radiance and Air read
-        // none): a shader resource, and still depth-read for the title's
+        // The depth the pass reads (Resolve and Miss; Radiance, Air and
+        // Probes read none): a shader resource, and still depth-read for the title's
         // draws that test it (D3D12 debug layer message 538 otherwise). A
         // texture that is no depth target takes the shader states only.
         let depth_title = found_views.borrow().iter().find(|(h, _)| *h == depth.ptr).map(|&(_, r)| r);
