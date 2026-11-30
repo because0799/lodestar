@@ -2685,6 +2685,9 @@ mod safety_tests {
         if crate::memory::ready(
             &list,
             host_heap,
+            "",
+            None,
+            &[],
             &[],
             &[],
             &[],

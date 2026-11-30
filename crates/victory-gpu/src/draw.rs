@@ -2393,6 +2393,7 @@ impl State {
     fn memory_ready(
         &self,
         list: &HostList,
+        name: &str,
         t: &crate::pipeline::Translated,
         compute: bool,
         use_: crate::memory::Use,
@@ -2426,7 +2427,23 @@ impl State {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
             }
         }
-        crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
+        // The builder's program it is, if one whose reads are followed, and
+        // its tables: the structured buffers it reads through root views
+        // (`crate::memory::follow`; ported from our tree, 2026-11-30).
+        let program = crate::pipeline::builder_program(self.pipeline as This);
+        let tables: Vec<(u32, u64)> = match program {
+            Some(_) => t
+                .used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Descriptor && u.stride > 1)
+                .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
+                    Some(&Root::View(address)) => Some((u.stride, address)),
+                    _ => None,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        crate::memory::ready(list, heap, name, program, &tables, &addresses, &written, &constants, use_, t.threads)
     }
 
     /// The bound heap holding `handle`.
@@ -2771,7 +2788,7 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, t, compute, use_) else {
+                let Some(ready) = self.memory_ready(list, &p.name, t, compute, use_) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };

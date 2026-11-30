@@ -383,6 +383,16 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
+/// The builder's program the title's pipeline `this` is, of those whose
+/// reads the host follows past their arguments (`crate::memory::builder_program`:
+/// the name of the `.pdb` its container carries). Ported from our tree
+/// (2026-11-30), where following `LoadInstances` and `LeafRehydration` ended
+/// the light that went out and 1,778 missed pages of vertices.
+#[cfg(windows)]
+pub(crate) fn builder_program(this: This) -> Option<&'static str> {
+    if this.is_null() { None } else { pipeline(this).program }
+}
+
 /// A stage of the builder was dropped after all: none runs for the rest of
 /// this frame and the next (what it fed is not there).
 #[cfg(windows)]
@@ -523,6 +533,10 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// Which of the builder's programs it is, of those whose reads the host
+    /// follows past their arguments ([`builder_program`]).
+    #[cfg(windows)]
+    program: Option<&'static str>,
     /// Process-local creation ID for correlating a trace across pointer reuse.
     #[cfg(windows)]
     trace_creation: u64,
@@ -728,6 +742,8 @@ fn hand_out(
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
+    let program = shaders.first().filter(|_| builder).and_then(|s| crate::memory::builder_program(&s.container));
+    #[cfg(windows)]
     if builder {
         // Another stage: the group is looked at again at its next dispatch.
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -743,6 +759,8 @@ fn hand_out(
         masked: OnceLock::new(),
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        program,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
         #[cfg(windows)]
