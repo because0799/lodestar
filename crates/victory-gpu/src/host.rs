@@ -6267,7 +6267,8 @@ fn late_line(frames: f64) {
         tracing::info!(
             "title buffer copies at their place in the lists, per frame (VICTORY_COPIES_IN_PLACE): {:.1} of {:.1} KB, {:.1} of them out \
              of what shaders wrote; {:.2} copies into textures out of what shaders wrote; {:.1} constants read in place; {:.2} fills \
-             that took a copy's bytes (VICTORY_FORWARD_PLACED={})",
+             that took a copy's bytes (VICTORY_FORWARD_PLACED={}); {:.2} read back out of what shaders stored by address \
+             (VICTORY_COPY_STORED={:?})",
             t[0],
             t[1] / 1024.0,
             t[2],
@@ -6275,6 +6276,8 @@ fn late_line(frames: f64) {
             constants,
             t[4],
             u8::from(place::forward_on()),
+            t[5],
+            place::stored(),
         );
     }
     place::log_narrow(frames);
@@ -10931,6 +10934,17 @@ impl HostList {
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
         }
+    }
+
+    /// Whether shaders of the list were declared, so far, to write all of
+    /// `[address, address + len)` of title memory (one declared range holds
+    /// it whole). For [`HostList::place_read`]; ported from our tree
+    /// (2026-11-30). A scan of the list's steps, a few times a frame.
+    pub(crate) fn writes_declared(&self, address: usize, len: usize) -> bool {
+        self.deferred()
+            .copies
+            .iter()
+            .any(|step| matches!(step, Step::GpuWrite(_, at, n) if *at <= address && address + len <= *at + *n))
     }
 
     /// A batched clamp was recorded: what shaders are declared to write

@@ -529,6 +529,10 @@ pub(crate) struct Ready {
     pub(crate) faults: u64,
     /// The view heap slot of the null view; copy `n`'s view is `n` further.
     pub(crate) base: u32,
+    /// The slot a program of a structure's size stores into ([`asks_size`]),
+    /// to be noted with [`note_stored`] once its dispatch is recorded; `None`
+    /// for any other program or with `VICTORY_COPY_STORED=0`.
+    pub(crate) size_slot: Option<u64>,
 }
 
 impl Memory {
@@ -1490,6 +1494,36 @@ pub(crate) fn in_size_pages(at: u64, len: u64) -> bool {
     len > 0 && (at / 4096..=(at + len - 1) / 4096).all(|p| pages.contains(&p))
 }
 
+/// The key ([`HostList::first_use`]) of a slot of 8 bytes that a program of
+/// a structure's size of the list stored into ([`asks_size`]: its first
+/// written view is the slot itself, `w=d8b732300`, `d8b732308`, ... in run
+/// port_d's miss log). shortcut: the slot's address in 8-byte units is cut
+/// to 33 bits, so slots 64 GiB apart share a key.
+fn stored_key(slot: u64) -> usize {
+    usize::MAX - (10 << 33) - ((slot >> 3) & 0x1_FFFF_FFFF) as usize
+}
+
+/// Whether a program of a structure's size of `list` stored into every slot
+/// of 8 bytes of `[at, at + len)` so far (`VICTORY_COPY_STORED`,
+/// `crate::host::HostList::place_read`). Ported from our tree (2026-11-30)
+/// with this rule added: upstream's answer of the size
+/// (`VICTORY_BVH_SIZE_ANSWER`) keeps the slot in title memory at the
+/// maximum, and a slot the list did not store into may hold an older
+/// structure's size on the card.
+pub(crate) fn stored_here(list: &HostList, at: u64, len: u64) -> bool {
+    len > 0 && (at..at + len).step_by(8).all(|slot| list.used(stored_key(slot)))
+}
+
+/// Notes that a program of a structure's size of `list` stores into `slot`
+/// ([`Ready::size_slot`]), once its dispatch is recorded in the list. Not
+/// earlier, in [`ready`]: a mark for a dispatch that is then dropped (no
+/// view heap room, a root view that cannot be bound) would let
+/// [`stored_here`] read back the card's older bytes of the slot over the
+/// answer's maximum (found in review of the port, 2026-11-30).
+pub(crate) fn note_stored(list: &HostList, slot: u64) {
+    list.first_use(stored_key(slot));
+}
+
 /// Whether one of `lists` asks for sizes.
 pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool {
     let mut lists = lists;
@@ -1506,6 +1540,60 @@ pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool
 
 mod follow;
 pub(crate) use follow::program as builder_program;
+
+/// The copy that holds `[address, address + len)` for the shaders that find
+/// memory by address, and the offset of `address` in it: if the range lies
+/// in one page and that page is no arena's (a window of title memory around
+/// a small buffer, or a title buffer's own copy: what shaders store there
+/// comes back to title memory, [`Memory::small`]). For
+/// `crate::host::HostList::place_read`; ported from our tree (2026-11-30).
+/// The directory's second dword of a page is still the page's byte offset in
+/// its copy ([`fill`]; 0 for a window, which begins at its page).
+pub(crate) fn window_at(address: u64, len: u64) -> Option<(Arc<Shadow>, u64)> {
+    let guard = take();
+    let m = guard.as_ref()?;
+    let page = address / PAGE;
+    if len == 0 || (address + len - 1) / PAGE != page || m.pages.contains_key(&page) {
+        return None;
+    }
+    let shadow = m.copies.get(m.copy_of(page)?)?.clone();
+    // SAFETY: an entry of the directory, under the mutex.
+    let offset = u64::from(unsafe { m.entry(page).add(1).read_volatile() });
+    let at = offset + address % PAGE;
+    (at + len <= shadow.span().1).then_some((shadow, at))
+}
+
+/// `VICTORY_BVH_MISSES`: a buffer copy of the title's that reads or writes
+/// memory shaders may reach by address (`c <frame> <to> <from> <len> <how>`;
+/// `placed`: done on the card at its place in the list, `read`: on the CPU
+/// at submission and read back from the card when the list has run
+/// (`crate::host::HostList::place_read`), `late`: done when the list has run,
+/// out of title memory (`VICTORY_BVH_SIZE_COPY=1`,
+/// `crate::host::place::late_size_copy`), `cpu`: on the CPU at submission
+/// alone; then ` answered` where a slot of the source holds an answer of
+/// `VICTORY_BVH_SIZE_ANSWER`). Ported from our tree (2026-11-30), where these lines found the
+/// sizes the title was handed from the slots' last use; `late` is upstream's
+/// way, new here.
+pub(crate) fn said_copy(to: usize, from: usize, len: usize, placed: bool, read: bool, late: bool) {
+    const FIRST: usize = 1 << 32;
+    if (to < FIRST && from < FIRST) || !misses::logged() {
+        return;
+    }
+    // (New here: whether the source holds an answer of the size, so that a
+    // run tells the copies the answer covered from those it did not.)
+    let answered = if crate::dxr::answered(from as u64, len as u64) { " answered" } else { "" };
+    misses::say(format!("c {} {to:x} {from:x} {len:x} {}{answered}", crate::frame::current(), copy_how(placed, read, late)));
+}
+
+/// The last field of a [`said_copy`] line.
+fn copy_how(placed: bool, read: bool, late: bool) -> &'static str {
+    match (placed, read, late) {
+        (true, ..) => "placed",
+        (false, true, _) => "read",
+        (false, false, true) => "late",
+        (false, false, false) => "cpu",
+    }
+}
 
 /// What the dispatches that build or store by address find empty, kept apart
 /// by program: each builder program notes its misses in a note area of its
@@ -1577,9 +1665,8 @@ mod areas {
 /// argument the missed pages lie beside (scripts of ours that read the log,
 /// not in this repository), and so what [`ready`] has to make
 /// ready more of. Ported from our tree (2026-11-30), where it found the
-/// stale instances and the leaves unpacked without their vertices. (Its `c`
-/// lines, the title's buffer copies, belong to the place-read port and are
-/// not here.)
+/// stale instances and the leaves unpacked without their vertices. Its `c`
+/// lines are the title's buffer copies ([`said_copy`]).
 mod misses {
     use std::io::Write;
     use std::sync::{Mutex, OnceLock};
@@ -1938,6 +2025,13 @@ pub(crate) fn ready(
             m.faults.2
         },
         base,
+        // Noted as stored into only once the dispatch is recorded
+        // (`crate::draw`'s `dispatch`, [`note_stored`]): `ready` may still
+        // return `None` above, and the draw may still be dropped after it.
+        size_slot: (builds
+            && crate::host::place::stored() != crate::host::place::Stored::Off
+            && asks_size(written, constants, threads))
+        .then(|| written[0]),
     })
 }
 
@@ -2290,6 +2384,24 @@ mod tests {
         super::size_page(0x7777_2000);
         assert!(super::in_size_pages(0x7777_1ffc, 8));
         assert!(!super::in_size_pages(0x7777_2ffc, 8));
+    }
+
+    #[test]
+    fn a_copy_line_says_how_the_copy_went() {
+        assert_eq!(super::copy_how(true, false, false), "placed");
+        assert_eq!(super::copy_how(false, true, false), "read");
+        assert_eq!(super::copy_how(false, false, true), "late");
+        assert_eq!(super::copy_how(false, false, false), "cpu");
+    }
+
+    #[test]
+    fn slots_stored_into_have_keys_of_their_own() {
+        let (a, b) = (super::stored_key(0xd_8b73_2300), super::stored_key(0xd_8b73_2308));
+        assert_ne!(a, b);
+        // Below the other bands of keys a list is asked about, above the next.
+        for key in [a, b, super::stored_key(0), super::stored_key(u64::MAX)] {
+            assert!(key <= usize::MAX - (10 << 33) && key > usize::MAX - (11 << 33), "{key:#x}");
+        }
     }
 
     use super::*;

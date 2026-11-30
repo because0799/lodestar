@@ -633,6 +633,12 @@ pub(crate) struct State {
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
+    /// The slot the program bound last stores a structure's size into
+    /// (`crate::memory::Ready::size_slot`), noted for the list only once
+    /// [`Self::dispatch`] has recorded the dispatch (`VICTORY_COPY_STORED`;
+    /// ported from our tree, 2026-11-30, and moved here from
+    /// `crate::memory::ready` in review: a dropped dispatch stores nothing).
+    size_slot: Option<u64>,
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
@@ -2647,6 +2653,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
         let l = &list.list;
+        self.size_slot = None;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -2792,6 +2799,7 @@ impl State {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
+                self.size_slot = ready.size_slot;
                 Some(ready)
             } else {
                 None
@@ -4777,6 +4785,12 @@ impl State {
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        // A program of a structure's size is direct (one thread). One bound
+        // for an indirect execution is not noted: `place_read` then refuses
+        // an answered slot, and the title keeps the answer's maximum.
+        if let Some(slot) = self.size_slot.take() {
+            crate::memory::note_stored(list, slot);
+        }
         if crate::barstat::on() {
             let access = self.barstat_access(p, true);
             self.bar.dispatch(access, false);

@@ -381,6 +381,18 @@ pub(crate) fn keep_answers(at: usize, title: &[u8], merged: &[u8]) -> Option<Vec
     kept
 }
 
+/// Whether a slot holding an answer of ours lies in `[at, at + len)`: there
+/// title memory keeps the maximum ([`keep_answers`]) while the card's copy of
+/// the slot may hold an older structure's size
+/// (`crate::host::HostList::place_read`, which reads the card's).
+pub(crate) fn answered(at: u64, len: u64) -> bool {
+    let to = at.saturating_add(len);
+    if len == 0 || at >= SPAN[1].load(Ordering::Relaxed) || to <= SPAN[0].load(Ordering::Relaxed) {
+        return false;
+    }
+    SLOTS.lock().unwrap_or_else(|e| e.into_inner()).range(at.saturating_sub(7)..to).next().is_some()
+}
+
 fn put_answer(slot: u64, size: u64) {
     let bytes = size.to_le_bytes();
     crate::host::write_mapped(slot as *mut u8, bytes.as_ptr(), bytes.len());
@@ -605,6 +617,23 @@ mod tests {
         assert_eq!(keep_answers(at + 16, &title[16..], &merged[16..]), None);
         free_slot(slot);
         assert_eq!(keep_answers(at, &*title, &merged), None);
+    }
+
+    #[test]
+    fn a_range_is_answered_where_it_holds_an_answered_slot() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_slots();
+        const SLOT: u64 = 0xd_89bf_2308;
+        assert!(!answered(SLOT, 8));
+        assert!(hold_slot(SLOT));
+        assert!(answered(SLOT, 8));
+        assert!(answered(SLOT - 8, 16));
+        // A copy that ends where the slot begins, or begins where it ends.
+        assert!(!answered(SLOT - 8, 8));
+        assert!(!answered(SLOT + 8, 8));
+        assert!(!answered(SLOT, 0));
+        free_slot(SLOT);
+        assert!(!answered(SLOT, 8));
     }
 
     /// The builder's prebuild method in the test below: 0x1000 a geometry.

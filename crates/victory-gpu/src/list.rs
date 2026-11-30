@@ -1265,8 +1265,16 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     if len == 0 {
         return;
     }
+    // Out of what the list's shaders stored by address: the card's bytes
+    // too, when the list has run (`VICTORY_COPY_STORED`). Never with the
+    // late copy (`VICTORY_BVH_SIZE_COPY=1`) as well: a list's bottom-of-pipe
+    // writes land after its read-backs, so the late one would put title
+    // memory's slot (the answer of `VICTORY_BVH_SIZE_ANSWER`, or the slot's
+    // old size) over the exact size read back.
+    let read = list.place_read(to as usize, from as usize, len);
     let placed = list.place_copy(to as usize, from as usize, len);
-    let late = !placed && crate::host::place::late_size_copy(to as usize, from as usize, len);
+    let late = !placed && !read && crate::host::place::late_size_copy(to as usize, from as usize, len);
+    crate::memory::said_copy(to as usize, from as usize, len, placed, read, late);
     if placed {
         with_state(this, |_, state| state.copied());
     } else if late {

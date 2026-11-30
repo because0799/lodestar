@@ -35,7 +35,11 @@
 //! the card has read or written it. So are those of more than 8 MiB out of
 //! memory shaders do not write (streaming). With `VICTORY_BVH_SIZE_COPY=1`,
 //! a small one out of the ray-tracing builder's compacted sizes is done when
-//! its list has run instead ([`late_size_copy`]).
+//! its list has run instead ([`late_size_copy`]). A small one out of what the
+//! list's shaders store by address (the builder's compacted sizes) is ALSO
+//! read back from the card at its place in the list, and those bytes go into
+//! title memory when the list has run ([`HostList::place_read`],
+//! `VICTORY_COPY_STORED`, on by default); then it is not done late.
 
 use super::*;
 use crate::shadow::Shadow;
@@ -49,9 +53,74 @@ pub(super) fn on() -> bool {
 const MOST: usize = 8 << 20;
 
 /// Since the last frame-rate line: copies at their place, their bytes, those
-/// out of a host copy, texture copies out of one, and fills that took a
-/// copy's bytes ([`forwards`]).
-pub(super) static STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// out of a host copy, texture copies out of one, fills that took a copy's
+/// bytes ([`forwards`]), and copies read back out of what shaders stored by
+/// address ([`HostList::place_read`]).
+pub(super) static STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Which copies out of what shaders store by address [`HostList::place_read`]
+/// reads back from the card (`VICTORY_COPY_STORED`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Stored {
+    /// `0`: none; the copy at submission alone, as upstream has it.
+    Off,
+    /// Not given (the default), or anything but `0` and `declared`: a copy
+    /// whose bytes a program of a structure's size stored in the same list
+    /// ([`crate::memory::stored_here`]); one whose slot holds no answer of
+    /// the size (`VICTORY_BVH_SIZE_ANSWER`, [`crate::dxr::answered`]) also
+    /// where the list's shaders were only declared to write it, as in our
+    /// tree.
+    Here,
+    /// `declared`: wherever the list's shaders were declared to write the
+    /// copied bytes, answer or not: our tree's rule alone, for an A/B.
+    Declared,
+}
+
+/// [`Stored`] for what `VICTORY_COPY_STORED` says (`None`: not given).
+fn stored_of(set: Option<&str>) -> Stored {
+    match set.map(str::trim) {
+        Some("0") => Stored::Off,
+        Some("declared") => Stored::Declared,
+        _ => Stored::Here,
+    }
+}
+
+/// `VICTORY_COPY_STORED` (on unless `0`): whether, and which, copies out of
+/// what the list's shaders stored by address, into memory nothing on the
+/// card reads, are read back from the card ([`HostList::place_read`]).
+/// Ported from our tree (2026-11-30).
+pub(crate) fn stored() -> Stored {
+    static ON: OnceLock<Stored> = OnceLock::new();
+    *ON.get_or_init(|| stored_of(std::env::var("VICTORY_COPY_STORED").ok().as_deref()))
+}
+
+/// The most bytes of one such copy (the title copies 8: one slot).
+const STORED_MOST: usize = 64 << 10;
+
+/// Whether [`HostList::place_read`] reads back a copy, of what was found: the
+/// rule ([`stored`]), whether copies at their place are on at all, the
+/// source and the length, whether the destination has a host copy, whether
+/// the list's shaders were declared to write all of the source so far,
+/// whether a program of a structure's size of this list stored there, and
+/// whether a slot there holds an answer of the size. Pure, for testing.
+///
+/// Why the answer matters: `VICTORY_BVH_SIZE_ANSWER` keeps the builder's
+/// stores out of the slot in title memory, not out of the card's copy of it.
+/// Where no program of the list stored into the slot, the card may hold the
+/// size of a structure the slot was used for before, and reading that back
+/// would put it over the maximum the answer gave: the fault itself again.
+/// Where the slot holds no answer, title memory has that old size anyway, and
+/// the card's bytes are no worse.
+#[allow(clippy::too_many_arguments)]
+fn reads(rule: Stored, placing: bool, src: usize, len: usize, dst_copy: bool, declared: bool, here: bool, answered: bool) -> bool {
+    if rule == Stored::Off || !placing || src < 1 << 32 || len == 0 || len > STORED_MOST || dst_copy || !declared {
+        return false;
+    }
+    match rule {
+        Stored::Declared => true,
+        _ => here || !answered,
+    }
+}
 
 /// Constants read on the card directly from a placed copy's host copy.
 pub(super) static CONSTANTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -670,6 +739,75 @@ impl HostList {
         true
     }
 
+    /// A copy of `len` bytes out of memory the list's shaders store in by
+    /// address (a small title buffer the structure builder writes a result
+    /// to) into title memory that has no host copy: the bytes as the card
+    /// has them at this place of the list go into title memory at `dst` when
+    /// the list has run (with its read-backs, before its bottom-of-pipe
+    /// writes). `false` if it is not such a copy ([`reads`]). The copy at
+    /// submission is made as well, as before: what a step of the submission
+    /// reads at `dst` on the CPU is what it was.
+    ///
+    /// The title asks the builder for a new structure's compacted size
+    /// (`GetBVHCompactedSize`, a program of one thread, stores `(nodes + 1) *
+    /// 64` into a slot of a small buffer), copies the slot out with a buffer
+    /// copy IN THE SAME LIST and reads that copy on the CPU a frame or two
+    /// later, to take memory of that size and compact the structure into it.
+    /// The slots are used again every frame. A copy to memory without a host
+    /// copy is made on the CPU when the list is submitted, before any of it
+    /// runs: it took what the slot held from its last use, another
+    /// structure's size, and the compacted structures lay over each other.
+    ///
+    /// Ported from our tree (2026-11-30). There, without the builder's size
+    /// answered, 700 of 5,505 instances in a house named a place that held
+    /// another structure's leaves (run rt6_e); with this and the title held
+    /// for the sizes (`VICTORY_BVH_SIZES_HOLD`, not ported) 0 of 7,110, 25.2
+    /// frames a second against 14.6, 0.97 GB of arenas against 1.4 (rt6_h).
+    /// Here upstream answers the slot with the builder's maximum instead
+    /// (`VICTORY_BVH_SIZE_ANSWER`, on with the builder): the title never
+    /// reads a stale size, but every structure takes its maximum room. The
+    /// re-based tree's dump with the answer alone (run port_d): 236 of 1,063
+    /// structures that instances name wrong (our tree: 3 of 1,479). With the
+    /// answer this gives the exact size where the title reads after the
+    /// list has landed, the maximum where it reads before; the card's
+    /// program still runs and stores the true size into its copy of the slot
+    /// (the answer only keeps it out of title memory: 2,918 dispatches of
+    /// `GetBVHCompactedSize` in run port_d's miss log).
+    pub(crate) fn place_read(&self, dst: usize, src: usize, len: usize) -> bool {
+        let rule = stored();
+        if rule == Stored::Off || len == 0 || len > STORED_MOST || src < 1 << 32 {
+            return false;
+        }
+        let dst_copy = crate::shadow::peek(dst as u64, len as u64).is_some();
+        let declared = !dst_copy && self.writes_declared(src, len);
+        let here = declared && crate::memory::stored_here(self, src as u64, len as u64);
+        let answered = declared && !here && crate::dxr::answered(src as u64, len as u64);
+        if !reads(rule, on(), src, len, dst_copy, declared, here, answered) {
+            return false;
+        }
+        let Some(host) = host() else {
+            return false;
+        };
+        let Some((from, offset)) = crate::memory::window_at(src as u64, len as u64) else {
+            return false;
+        };
+        let Some(back) = host.read_back(len as u64) else {
+            return false;
+        };
+        // SAFETY: an open list; live buffers (the list holds the read-back
+        // buffer, the memory by address its copies), ranges inside them.
+        // (Full waits, as in our tree: a few copies a frame.)
+        unsafe {
+            wait_for_all(host, &self.list);
+            self.list.CopyBufferRegion(back.resource(), 0, &from.buffer, offset, len as u64);
+            wait_for_all(host, &self.list);
+        }
+        self.defer_read_back(back, dst as *mut u8, [len, 1, len]);
+        STATS[5].fetch_add(1, Ordering::Relaxed);
+        self.changed_something();
+        true
+    }
+
     /// Snapshots `[src, src + len)` on the card when the most recent write to
     /// those bytes in this recording is a [`HostList::place_copy`] that
     /// covers the whole range, returning `(buffer, gpu_address)` in
@@ -830,6 +968,43 @@ impl HostList {
 #[cfg(test)]
 mod tests {
     use super::{Forward, Standing};
+
+    #[test]
+    fn copy_stored_is_on_unless_0() {
+        use super::{Stored, stored_of};
+        assert_eq!(stored_of(None), Stored::Here);
+        assert_eq!(stored_of(Some("1")), Stored::Here);
+        assert_eq!(stored_of(Some(" 0 ")), Stored::Off);
+        assert_eq!(stored_of(Some("declared")), Stored::Declared);
+    }
+
+    /// (Ported from our tree, 2026-11-30, with the rule for answered slots
+    /// that upstream's `VICTORY_BVH_SIZE_ANSWER` asks for.)
+    #[test]
+    fn a_stored_copy_is_read_back_only_when_each_condition_holds() {
+        use super::{STORED_MOST, Stored, reads};
+        const SLOT: usize = 0xd_89bf_2300;
+        // (rule, placing, src, len, dst has a host copy, declared, stored here, answered)
+        assert!(reads(Stored::Here, true, SLOT, 8, false, true, true, true));
+        assert!(!reads(Stored::Off, true, SLOT, 8, false, true, true, false));
+        assert!(!reads(Stored::Here, false, SLOT, 8, false, true, true, false));
+        // Below 4 GiB nothing is stored by address.
+        assert!(!reads(Stored::Here, true, 0xffff_0000, 8, false, true, true, false));
+        assert!(!reads(Stored::Here, true, SLOT, 0, false, true, true, false));
+        assert!(reads(Stored::Here, true, SLOT, STORED_MOST, false, true, true, false));
+        assert!(!reads(Stored::Here, true, SLOT, STORED_MOST + 1, false, true, true, false));
+        // A destination with a host copy is `place_copy`'s.
+        assert!(!reads(Stored::Here, true, SLOT, 8, true, true, true, false));
+        // Never where the list's shaders were not declared to write it.
+        assert!(!reads(Stored::Here, true, SLOT, 8, false, false, true, false));
+        assert!(!reads(Stored::Declared, true, SLOT, 8, false, false, true, false));
+        // Declared, not stored here: read back unless the slot holds an
+        // answer (the card may hold an older structure's size).
+        assert!(reads(Stored::Here, true, SLOT, 8, false, true, false, false));
+        assert!(!reads(Stored::Here, true, SLOT, 8, false, true, false, true));
+        // Our tree's rule reads it all the same.
+        assert!(reads(Stored::Declared, true, SLOT, 8, false, true, false, true));
+    }
 
     #[test]
     fn a_size_copy_goes_behind_its_list_only_when_each_condition_holds() {
