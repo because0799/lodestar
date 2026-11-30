@@ -2483,7 +2483,12 @@ mod tests {
     /// On the card (not run without a device): a page given back tells the
     /// write watch of its directory entry, so the card's directory does not
     /// keep naming the place another page takes next.
+    ///
+    /// Ignored like the other tests on the card (it makes the process's host,
+    /// an arena on the card and memory above 4 GiB): run it by name. It
+    /// passes alone (2026-11-30).
     #[test]
+    #[ignore = "on the card; a process of its own: cargo test -p victory-gpu --lib a_page_given_back_tells_the_write_watch -- --ignored --nocapture"]
     fn a_page_given_back_tells_the_write_watch() {
         let Some(mut m) = Memory::new() else {
             eprintln!("title memory by address cannot be made here: not run");
