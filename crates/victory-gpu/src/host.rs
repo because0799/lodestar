@@ -13953,6 +13953,7 @@ impl Meter {
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
+        crate::watch::spin_line(frames);
         crate::streamline::line(frames);
         crate::resource::slot_evict_line();
         card_clock_line(frames, ms);

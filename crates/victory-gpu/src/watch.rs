@@ -408,17 +408,150 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
 });
 
 fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
-    if let Ok(j) = JOURNAL.try_read() {
+    if let Some(j) = tried(JOURNAL.try_read()) {
+        return j;
+    }
+    if let Some(j) = spun(|| tried(JOURNAL.try_read())) {
         return j;
     }
     waited(1, || JOURNAL.read().unwrap_or_else(|e| e.into_inner()))
 }
 
 fn journal_mut() -> std::sync::RwLockWriteGuard<'static, Journal> {
-    if let Ok(j) = JOURNAL.try_write() {
+    if let Some(j) = tried(JOURNAL.try_write()) {
+        return j;
+    }
+    if let Some(j) = spun(|| tried(JOURNAL.try_write())) {
         return j;
     }
     waited(2, || JOURNAL.write().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// A lock tried once: taken, or `None` if another holds it. A poisoned one
+/// counts as taken, as everywhere here (`unwrap_or_else(into_inner)`):
+/// otherwise, after one panic under it, every look of [`spun`] would wait
+/// out the whole limit before the blocking call recovered it anyway.
+fn tried<G>(attempt: std::sync::TryLockResult<G>) -> Option<G> {
+    match attempt {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// How long a thread of ours that a frame waits for looks again for one of
+/// this file's shared locks (the guards', the journal's, the ranges being
+/// asked about in [`ASKING`], through both [`Asking::hold`] and
+/// [`Askings::hold`], the latter being what a submission's askings use by
+/// default, [`hold_pages`]) before it sleeps for it
+/// (`VICTORY_LOCK_SPIN_US=<microseconds>`, at most 10,000; 0 or not given,
+/// the default: it sleeps at once, as upstream does).
+///
+/// Ported from our tree (2026-11-30). They are sleeping locks that wake one
+/// waiter, and that waiter has to get a processor before anybody else is
+/// woken. A frame's timeline of 2026-11-29 in our tree (run g5, 16 logical
+/// processors, 3.5 of them idle) had the guards' lock free for 2.2 ms while a
+/// title thread woken for it had not run yet: the heaps' records slept
+/// behind it for 3.2 ms and the preparing thread behind those for 4.7. A
+/// thread that looks again takes the lock the moment it is free, whoever was
+/// woken for it. 200 there: 27.3-28.2 -> 25.7 ms a frame, 1.6-2.5 ms gained.
+/// That was measured before upstream made refresh checks lock-free
+/// (`WRITTEN_EPOCHS`, 27d312d3), so the journal's read lock is taken less
+/// often here and the gain has to be measured again.
+///
+/// Only threads of ours the frame waits for look again
+/// ([`crate::cores::waited_for`]); the title's threads, and the threads that
+/// translate lists (placed by `keep_list_worker`, not through `ask`), sleep
+/// as before. In our tree the list threads were left out too. The set is
+/// still larger than the one measured (`victory-late-fills`, `victory-ask`
+/// and a larger `victory-wide` pool, see [`crate::cores::waited_for`]), so
+/// the A/B wants SMT off as well as on, with the spin line's "looks given
+/// up" watched. Two more things to watch there: with
+/// `VICTORY_SUBMIT_PRIORITY=15` a time-critical spinner could keep a
+/// preempted holder off its processor (the loop yields after its first
+/// rounds for that, [`spun_for`]); and std's locks are not fair, so a title
+/// thread woken for the guards may find them taken by a spinner again (in a
+/// diagnostics build compare the lock_waits line's "guards" with and
+/// without; if the title waits longer, keep the spin off [`guards`]).
+fn lock_spin() -> Option<std::time::Duration> {
+    static SPIN: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *SPIN.get_or_init(|| {
+        let us = std::env::var("VICTORY_LOCK_SPIN_US").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        (us > 0).then(|| std::time::Duration::from_micros(us.min(10_000)))
+    })
+}
+
+/// Since the last frame line, in every build ([`spin_line`]): locks taken by
+/// looking again, looks given up (the thread then slept, as before), and the
+/// nanoseconds of both.
+static SPUN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// With [`lock_spin`], on a thread of ours a frame waits for: `take` tried
+/// again and again for that long. `None`: not taken (or not asked for), and
+/// the caller sleeps for the lock.
+fn spun<T>(take: impl FnMut() -> Option<T>) -> Option<T> {
+    let limit = lock_spin()?;
+    if !crate::cores::waited_for() {
+        return None;
+    }
+    spun_for(limit, take)
+}
+
+/// [`spun`]'s loop, apart from the switch and the thread (for the tests).
+///
+/// After its first [`SPUN_BUSY`] rounds it gives the processor away between
+/// looks (`yield_now`, Windows' `SwitchToThread`): a holder of the lock that
+/// was preempted on this very processor gets to run and let it go, even
+/// when the looking thread is time critical (`VICTORY_SUBMIT_PRIORITY=15`),
+/// where Windows would otherwise keep running the looker until it gave up.
+/// With nobody else ready it returns at once. (Ours only spun; the busy
+/// rounds alone cover a lock let go within a few microseconds, as there.)
+fn spun_for<T>(limit: std::time::Duration, mut take: impl FnMut() -> Option<T>) -> Option<T> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let began = std::time::Instant::now();
+    let mut rounds = 0u32;
+    loop {
+        if rounds < SPUN_BUSY {
+            rounds += 1;
+            for _ in 0..24 {
+                std::hint::spin_loop();
+            }
+        } else {
+            std::thread::yield_now();
+        }
+        if let Some(taken) = take() {
+            SPUN[0].fetch_add(1, Relaxed);
+            SPUN[2].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+            return Some(taken);
+        }
+        if began.elapsed() >= limit {
+            SPUN[1].fetch_add(1, Relaxed);
+            SPUN[3].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+            return None;
+        }
+    }
+}
+
+/// Rounds of [`spun_for`] that only spin (24 pauses each, a few
+/// microseconds at most in all) before it yields between looks.
+const SPUN_BUSY: u32 = 16;
+
+/// The frame-rate line's part of [`lock_spin`], per frame; nothing without
+/// the switch.
+pub(crate) fn spin_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n: [u64; 4] = std::array::from_fn(|i| SPUN[i].swap(0, Relaxed));
+    if lock_spin().is_none() || frames <= 0.0 {
+        return;
+    }
+    tracing::info!(
+        "shared locks of the write watch, per frame (VICTORY_LOCK_SPIN_US): {:.0} taken by looking again ({:.2} ms of looking), \
+         {:.0} looks given up and slept for ({:.2} ms)",
+        n[0] as f64 / frames,
+        n[2] as f64 / 1e6 / frames,
+        n[1] as f64 / frames,
+        n[3] as f64 / 1e6 / frames,
+    );
 }
 
 /// Since the last line: waits and nanoseconds of waiting, of all threads, for
@@ -471,21 +604,42 @@ pub(crate) fn lock_waits(frames: f64) -> String {
 /// Taken before the journal's lock, never under it.
 static ASKING: (Mutex<Vec<(usize, usize)>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
 
+/// [`ASKING`]'s list, locked, once none of the ranges held `meets` the
+/// caller's ([`Asking::hold`], [`Askings::hold`]): it waits on the condvar
+/// until then, as upstream does. With [`lock_spin`], a thread a frame waits
+/// for first looks again for that long, the list let go between looks
+/// (ported from our tree, 2026-11-30, where every submission's asking went
+/// through [`Asking::hold`]: here [`Askings::hold`] is the default path, so
+/// both share this). No wake-up is lost: the condvar is only told on
+/// [`Drop`], and a looker that gives up goes through the same wait.
+fn asking_free(meets: impl Fn(&[(usize, usize)]) -> bool) -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
+    let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+    if meets(&held) && lock_spin().is_some() && crate::cores::waited_for() {
+        drop(held);
+        let again = spun(|| tried(ASKING.0.try_lock()).filter(|held| !meets(held)));
+        held = match again {
+            Some(free) => free,
+            None => ASKING.0.lock().unwrap_or_else(|e| e.into_inner()),
+        };
+    }
+    if meets(&held) {
+        held = waited(0, || {
+            let mut held = held;
+            while meets(&held) {
+                held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+            }
+            held
+        });
+    }
+    held
+}
+
 /// Pages `[first, last)` held in [`ASKING`] until dropped.
 struct Asking(usize, usize);
 
 impl Asking {
     fn hold(first: usize, last: usize) -> Asking {
-        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
-        if held.iter().any(|&(a, b)| a < last && first < b) {
-            held = waited(0, || {
-                let mut held = held;
-                while held.iter().any(|&(a, b)| a < last && first < b) {
-                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
-                }
-                held
-            });
-        }
+        let mut held = asking_free(|held| held.iter().any(|&(a, b)| a < last && first < b));
         held.push((first, last));
         Asking(first, last)
     }
@@ -531,16 +685,7 @@ struct Askings(Vec<(usize, usize)>);
 impl Askings {
     /// `ranges`: page ranges in order, none touching another ([`merged`]).
     fn hold(ranges: Vec<(usize, usize)>) -> Askings {
-        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
-        if held.iter().any(|&(a, b)| overlaps(&ranges, a, b)) {
-            held = waited(0, || {
-                let mut held = held;
-                while held.iter().any(|&(a, b)| overlaps(&ranges, a, b)) {
-                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
-                }
-                held
-            });
-        }
+        let mut held = asking_free(|held| held.iter().any(|&(a, b)| overlaps(&ranges, a, b)));
         held.extend_from_slice(&ranges);
         Askings(ranges)
     }
@@ -2797,7 +2942,10 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
         Ok(g) => g,
         // (Held by this, whoever panicked with it: not to be asked for again.)
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner())),
+        Err(std::sync::TryLockError::WouldBlock) => match spun(|| tried(GUARDS.try_lock())) {
+            Some(g) => g,
+            None => waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner())),
+        },
     };
     settle(&mut g);
     g
@@ -4517,6 +4665,45 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    #[test]
+    fn a_lock_looked_for_again_is_taken_when_free_and_given_up_after_the_limit() {
+        // Free on the third look: taken, well before the limit.
+        let mut looks = 0;
+        let got = spun_for(std::time::Duration::from_secs(5), || {
+            looks += 1;
+            (looks >= 3).then_some(looks)
+        });
+        assert_eq!(got, Some(3));
+        // Free only after the busy rounds, while it yields between looks.
+        let mut looks = 0;
+        let got = spun_for(std::time::Duration::from_secs(5), || {
+            looks += 1;
+            (looks > SPUN_BUSY + 20).then_some(looks)
+        });
+        assert_eq!(got, Some(SPUN_BUSY + 21));
+        // A poisoned lock counts as taken, at the first look.
+        let lock = std::sync::Arc::new(Mutex::new(7));
+        let poisoner = std::sync::Arc::clone(&lock);
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.lock().unwrap();
+            panic!("poisons the lock (on purpose, for the test)");
+        })
+        .join();
+        assert!(lock.is_poisoned());
+        assert_eq!(tried(lock.try_lock()).map(|g| *g), Some(7));
+        let busy = Mutex::new(0);
+        let _held = busy.lock().unwrap();
+        assert!(tried(busy.try_lock()).is_none());
+        // Never free: given up once the limit has passed.
+        let began = std::time::Instant::now();
+        assert_eq!(spun_for(std::time::Duration::from_micros(300), || None::<()>), None);
+        assert!(began.elapsed() >= std::time::Duration::from_micros(300));
+        // Without the switch (the tests never set it) nothing looks again.
+        if std::env::var_os("VICTORY_LOCK_SPIN_US").is_none() {
+            assert!(spun(|| Some(())).is_none());
+        }
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {

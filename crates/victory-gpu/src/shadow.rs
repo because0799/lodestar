@@ -2402,14 +2402,29 @@ pub(crate) fn wait_spin() -> u64 {
 /// seconds of 256 at 40 ms a frame or more in place of 28, and the stretch in which a scene
 /// streams in 38.9 ms a frame in place of 41.6 (runs v5q, v6q; gameplay not measured, the
 /// title's own threads want processors there, hence 6 of 16).
+///
+/// The whole count, asked for or not, is worked out once and kept. Ported from our tree
+/// (2026-11-30): unset, `available_parallelism` was asked at every call (eight places here,
+/// each `wide` and its kin), about 12 of 2,553 samples of the submitting thread there, some
+/// 0.15 ms a frame. No switch: the number is the same, only not asked again.
 fn wide_threads() -> usize {
-    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| {
-        let n = std::env::var("VICTORY_WIDE_THREADS").ok()?.trim().parse::<usize>().ok()?.clamp(1, 32);
-        tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
-        Some(n)
-    });
-    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let asked = std::env::var("VICTORY_WIDE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        let n = wide_threads_for(asked, std::thread::available_parallelism().ok().map(|n| n.get()));
+        if asked.is_some() {
+            tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
+        }
+        n
+    })
+}
+
+/// [`wide_threads`] for what was asked and so many logical processors (`None`: not known).
+fn wide_threads_for(asked: Option<usize>, processors: Option<usize>) -> usize {
+    match asked {
+        Some(n) => n.clamp(1, 32),
+        None => processors.map_or(4, |n| n * 3 / 8).clamp(2, 8),
+    }
 }
 
 fn run_scoped_helper(workers: &Workers, work: ScopedWork, len: usize, grain: usize, chunks: usize) {
@@ -3171,9 +3186,21 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
+    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide, wide_threads, wide_threads_for};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn the_wide_threads_are_three_eighths_of_the_processors_unless_asked_for() {
+        for (processors, threads) in [(Some(4), 2), (Some(8), 3), (Some(16), 6), (Some(24), 8), (Some(64), 8), (None, 4)] {
+            assert_eq!(wide_threads_for(None, processors), threads, "{processors:?} processors");
+        }
+        assert_eq!(wide_threads_for(Some(0), Some(16)), 1);
+        assert_eq!(wide_threads_for(Some(12), Some(8)), 12);
+        assert_eq!(wide_threads_for(Some(99), None), 32);
+        // Kept: the same number every time.
+        assert_eq!(wide_threads(), wide_threads());
+    }
 
     #[cfg(target_arch = "x86_64")]
     #[test]

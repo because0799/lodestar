@@ -804,8 +804,28 @@ pub(crate) fn host_written(resource: This) {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
+            HOST_WRITTEN_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
+}
+
+/// Counts the entries put in [`HOST_WRITTEN_AT`], so that a thread can tell
+/// that what [`host_written_like`] said for an address still holds without
+/// taking that map's lock (`crate::resource::texture_at`'s per-thread cache,
+/// `VICTORY_TEXTURE_AT_CACHE`). Only an insert can turn its `None` into a
+/// `Some`; a removal ([`forget`]) turns a `Some` into a `None`, and the cache
+/// keeps only what followed a `None`, so removals do not count.
+///
+/// Ported from our tree (2026-11-30): ours took no lock at all on a cache
+/// hit (the list threads stood in line at `PLACED_TEXTURES` for every
+/// look-up of a draw's textures, profile of 2026-11-27); this keeps that
+/// with upstream's host-written look in front.
+static HOST_WRITTEN_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`HOST_WRITTEN_EPOCH`] now: read before [`host_written_like`] is asked, so
+/// that a copy landing meanwhile makes the next look ask again.
+pub(crate) fn host_written_epoch() -> u64 {
+    HOST_WRITTEN_EPOCH.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// The title memory of textures the host copied into, by address: bytes

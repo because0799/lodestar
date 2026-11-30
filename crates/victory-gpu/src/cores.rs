@@ -415,18 +415,15 @@ pub(crate) fn keep_submit_core(what: &str) {
         THREAD_PRIORITY_HIGHEST,
     };
     keep_on_fast_cores(what);
-    let prio = match std::env::var("VICTORY_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
-        Some(p) => p.clamp(-2, 2),
-        None => {
-            if PLACED.load(std::sync::atomic::Ordering::Acquire) || SUBMIT_ALONE.load(std::sync::atomic::Ordering::Acquire) {
-                THREAD_PRIORITY_HIGHEST
-            } else {
-                THREAD_PRIORITY_ABOVE_NORMAL
-            }
-        }
-    };
+    let raised =
+        PLACED.load(std::sync::atomic::Ordering::Acquire) || SUBMIT_ALONE.load(std::sync::atomic::Ordering::Acquire);
+    let unset = if raised { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL };
+    let prio = submit_priority_for(std::env::var("VICTORY_SUBMIT_PRIORITY").ok().as_deref(), unset);
     // SAFETY: our own thread.
-    unsafe { SetThreadPriority(GetCurrentThread(), prio) };
+    let set = unsafe { SetThreadPriority(GetCurrentThread(), prio) } != 0;
+    if std::env::var_os("VICTORY_SUBMIT_PRIORITY").is_some() {
+        tracing::info!(what, priority = prio, set, "the submitting thread's priority (VICTORY_SUBMIT_PRIORITY)");
+    }
     let id = SUBMIT_SET.load(std::sync::atomic::Ordering::Acquire);
     if id != 0 {
         let ids = [id];
@@ -436,6 +433,31 @@ pub(crate) fn keep_submit_core(what: &str) {
         } else {
             tracing::warn!(what, error = %std::io::Error::last_os_error(), "could not pin submitting thread to dedicated core");
         }
+    }
+}
+
+/// The submitting thread's priority from `VICTORY_SUBMIT_PRIORITY` (`value`), else `unset`
+/// (not given or not a number: `THREAD_PRIORITY_HIGHEST` when placed or alone on its core,
+/// else `THREAD_PRIORITY_ABOVE_NORMAL`, as upstream had it).
+///
+/// A number from -2 to 2 is taken as it is, and so are 15 (`THREAD_PRIORITY_TIME_CRITICAL`)
+/// and -15 (`THREAD_PRIORITY_IDLE`); any other number is clamped to -2..2 as before.
+/// Ported from our tree (2026-11-30), where the switch took any Windows priority: 15 with
+/// `VICTORY_HELPER_PRIORITY=1` took a house interior from 35.4 to 32.6 ms a frame
+/// (9800X3D, SMT on and off). Clamped, 15 became 2
+/// (`HIGHEST`); whether 2 gives the same is not measured. Time critical on 8 logical
+/// processors can starve the title's threads: only when asked for.
+///
+/// Only `victory-submit` reads this switch. Upstream's sender thread (`victory-send`, with
+/// `VICTORY_SUBMIT_SPLIT=1`) sets itself to `ABOVE_NORMAL` and then takes
+/// `VICTORY_HELPER_PRIORITY` through [`keep_on_fast_cores`]; it is left alone here (in our
+/// tree the sending stage's thread also took this switch, a part that was not ported).
+fn submit_priority_for(value: Option<&str>, unset: i32) -> i32 {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_IDLE, THREAD_PRIORITY_TIME_CRITICAL};
+    match value.and_then(|v| v.trim().parse::<i32>().ok()) {
+        Some(p) if p == THREAD_PRIORITY_TIME_CRITICAL || p == THREAD_PRIORITY_IDLE => p,
+        Some(p) => p.clamp(-2, 2),
+        None => unset,
     }
 }
 
@@ -498,8 +520,42 @@ fn helper_priority() -> Option<i32> {
     })
 }
 
+thread_local! {
+    /// Whether this thread is one of ours that a frame waits for, or one of
+    /// those it shares its work with ([`ask`] at 1 or 2).
+    static WAITED_FOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calling thread is one of ours that a frame waits for
+/// ([`keep_on_fast_cores`], [`keep_helper_on_fast_cores`], and so
+/// [`keep_submit_core`]): such a thread may look again for one of the write
+/// watch's shared locks before it sleeps for it (`crate::watch`,
+/// `VICTORY_LOCK_SPIN_US`). Ported from our tree (2026-11-30).
+///
+/// Who that is upstream: `victory-submit`, `victory-send`, `victory-relay`,
+/// `victory-heap-sync`, `victory-aside`, `victory-late-fills`,
+/// `victory-late-wait`, `victory-ask`, the `victory-wide` helpers and the
+/// `victory-land` pool's helpers. Not the threads that translate lists: they
+/// are placed by [`keep_list_worker`], which does not pass through [`ask`],
+/// and in our tree they were left out the same way (`ask` at 3). The title's
+/// threads never are.
+///
+/// That is more threads than in the run where the spin was measured:
+/// `victory-late-fills` and `victory-ask` exist only upstream, and upstream's
+/// `victory-wide` pool is 3/8 of the logical processors, 2 to 8 (6 on 16, 3
+/// on 8), where ours was a quarter, 2 to 6 (4 on 16, 2 on 8). Each of them
+/// may spend up to the whole limit on a processor before it sleeps, so with
+/// SMT off (8 logical processors) the spin has to be measured again before
+/// it is trusted.
+pub(crate) fn waited_for() -> bool {
+    WAITED_FOR.get()
+}
+
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    if from <= 2 {
+        WAITED_FOR.set(true);
+    }
     if let Some(priority) = helper_priority() {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
@@ -692,6 +748,20 @@ mod tests {
         assert!(fast_from(&[(256, 0, 0, 0), (257, 0, 4, 2)], 0).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
+        // Threads a frame waits for are told apart (`VICTORY_LOCK_SPIN_US`); the many are not.
+        assert!(std::thread::spawn(|| (!waited_for(), {
+            keep_helper_on_fast_cores("test");
+            waited_for()
+        }))
+        .join()
+        .map(|(before, after)| before && after)
+        .unwrap());
+        assert!(!std::thread::spawn(|| {
+            keep_many_on_fast_cores("test");
+            waited_for()
+        })
+        .join()
+        .unwrap());
         std::thread::spawn(|| {
             hold_on_fast_cores(true);
             hold_on_fast_cores(false);
@@ -747,6 +817,22 @@ mod tests {
         assert!(unsafe { GetProcessDefaultCpuSets(GetCurrentProcess(), ids.as_mut_ptr(), ids.len() as u32, &mut count) } != 0);
         assert_eq!(ids[..count as usize], *PROCESS_SETS.get().map_or(&[][..], Vec::as_slice));
         println!("placed on {count} of {} logical processors", cpu_sets().len());
+    }
+
+    #[test]
+    fn the_submit_priority_takes_time_critical_and_idle_and_clamps_the_rest() {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_TIME_CRITICAL,
+        };
+        assert_eq!(submit_priority_for(None, THREAD_PRIORITY_ABOVE_NORMAL), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(submit_priority_for(None, THREAD_PRIORITY_HIGHEST), THREAD_PRIORITY_HIGHEST);
+        assert_eq!(submit_priority_for(Some("x"), THREAD_PRIORITY_HIGHEST), THREAD_PRIORITY_HIGHEST);
+        assert_eq!(submit_priority_for(Some(" 15 "), THREAD_PRIORITY_ABOVE_NORMAL), THREAD_PRIORITY_TIME_CRITICAL);
+        assert_eq!(submit_priority_for(Some("-15"), THREAD_PRIORITY_ABOVE_NORMAL), THREAD_PRIORITY_IDLE);
+        assert_eq!(submit_priority_for(Some("1"), THREAD_PRIORITY_HIGHEST), 1);
+        assert_eq!(submit_priority_for(Some("-2"), THREAD_PRIORITY_HIGHEST), -2);
+        assert_eq!(submit_priority_for(Some("7"), THREAD_PRIORITY_ABOVE_NORMAL), 2);
+        assert_eq!(submit_priority_for(Some("-9"), THREAD_PRIORITY_ABOVE_NORMAL), -2);
     }
 
     #[test]

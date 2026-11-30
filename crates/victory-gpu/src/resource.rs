@@ -4806,6 +4806,102 @@ pub(crate) fn placed_twins(this: This) -> Vec<(This, u32)> {
         .collect()
 }
 
+/// Whether each thread keeps what [`texture_at`] found in [`PLACED_TEXTURES`]
+/// (or made and put there), and finds it again without that table's lock
+/// (`VICTORY_TEXTURE_AT_CACHE=0`: no, every look-up takes the lock, as
+/// upstream did; on by default).
+///
+/// Ported from our tree (2026-11-30). Under the table's one lock the
+/// threads that translate lists stood in line for every look-up of a draw's
+/// textures (a profile of the first room, 2026-11-27); our tree kept a
+/// cache per thread in front of the whole look-up. Here it is keyed on the
+/// description with the filler words blanked, keeps only what came out of
+/// the table or was made into it (after the host-written look,
+/// `crate::texture::host_written_like`, said no), and each entry carries the
+/// count of host-written textures at that moment
+/// (`crate::texture::host_written_epoch`). A hit is taken only while that
+/// count is unchanged, so a texture the host copies into later still wins
+/// (the beard and make-up fix), and a hit takes neither `PLACED_TEXTURES`'
+/// lock nor `HOST_WRITTEN_AT`'s, as in ours. The table only grows and keeps
+/// its resources for the run, so what was found stays right. Not measured
+/// on upstream yet.
+#[cfg(windows)]
+fn texture_at_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_AT_CACHE").is_none_or(|v| v != "0"))
+}
+
+/// The per-thread table of [`texture_at_cache`], by address and description
+/// (filler blanked): the resource as a number, and the host-written count
+/// it was found at.
+#[cfg(windows)]
+type FoundPlaced = std::collections::HashMap<(u64, [u32; 14]), (usize, u64)>;
+
+#[cfg(windows)]
+thread_local! {
+    static FOUND_PLACED: std::cell::RefCell<FoundPlaced> = std::cell::RefCell::new(FoundPlaced::new());
+}
+
+/// How many a thread keeps ([`texture_at_cache`]) before it starts anew: as
+/// many as a long session's streaming names (our tree's figure).
+#[cfg(windows)]
+const FOUND_PLACED_MOST: usize = 1 << 16;
+
+/// What this thread found before for `address` and `desc`
+/// ([`texture_at_cache`]), if it was found at host-written count `epoch`.
+#[cfg(windows)]
+fn cache_found(address: u64, desc: &[u32; 14], epoch: u64) -> Option<This> {
+    if !texture_at_cache() {
+        return None;
+    }
+    FOUND_PLACED
+        .try_with(|found| found.borrow().get(&(address, *desc)).copied())
+        .ok()
+        .flatten()
+        .and_then(|(r, at)| (at == epoch).then_some(r as This))
+}
+
+/// Keeps `found`, found at host-written count `epoch`, for this thread
+/// ([`texture_at_cache`]).
+#[cfg(windows)]
+fn cache_keep(address: u64, desc: &[u32; 14], found: This, epoch: u64) {
+    if !texture_at_cache() {
+        return;
+    }
+    let _ = FOUND_PLACED.try_with(|kept| {
+        let mut kept = kept.borrow_mut();
+        if kept.len() >= FOUND_PLACED_MOST {
+            kept.clear();
+        }
+        kept.insert((address, *desc), (found as usize, epoch));
+    });
+}
+
+/// How many resources the filler alone would have added (a count for the
+/// log: `placed_filler_twins`). Diagnostics builds only: without that
+/// feature this whole block -- its mutex, its set, and its O(seen so far at
+/// this address) scan on every new raw description -- does not exist, not
+/// just "does nothing"; see `PLACED_RAW`. Called on a hit of
+/// [`texture_at_cache`] as well, so the count is the same with it.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn note_filler_twins(address: u64, raw: &[u32; 14], key: &[u32; 14]) {
+    if raw == key {
+        return;
+    }
+    let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.insert((address, *raw)) {
+        let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
+            let mut blank = *r;
+            blank[1] = 0;
+            blank[13] = 0;
+            blank == *key
+        });
+        if others.count() > 1 {
+            PLACED_TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
@@ -4827,6 +4923,17 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
+    // Found by this thread before ([`texture_at_cache`]), while no texture
+    // the host copied into has been noted since: then the host-written look
+    // below would say no again. Read before that look, so that a copy
+    // landing meanwhile makes the next call ask again. (Without
+    // `placed_copied` that look is never asked, and the count is left out.)
+    let epoch = if placed_copied() { crate::texture::host_written_epoch() } else { 0 };
+    if let Some(found) = cache_found(address, desc, epoch) {
+        #[cfg(feature = "diagnostics")]
+        note_filler_twins(address, &raw, &key);
+        return Some(found);
+    }
     // A title texture at that address that the host copied into, laid out
     // alike, is what the view reads: on the console the copy wrote this very
     // memory. A resource of our own for the view was filled from title
@@ -4842,27 +4949,10 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return Some(written);
     }
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    // How many resources the filler alone would have added (a count for
-    // the log: `placed_filler_twins`). Diagnostics builds only: without
-    // that feature this whole block -- its mutex, its set, and its O(seen
-    // so far at this address) scan on every new raw description -- does
-    // not exist, not just "does nothing"; see `PLACED_RAW`.
     #[cfg(feature = "diagnostics")]
-    if raw != key {
-        let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.insert((address, raw)) {
-            let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
-                let mut blank = *r;
-                blank[1] = 0;
-                blank[13] = 0;
-                blank == key
-            });
-            if others.count() > 1 {
-                PLACED_TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-    }
+    note_filler_twins(address, &raw, &key);
     if let Some(&r) = map.get(&(address, *desc)) {
+        cache_keep(address, desc, r as This, epoch);
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
@@ -4884,6 +4974,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    cache_keep(address, desc, out, epoch);
     tracing::debug!(
         address = format_args!("{address:#x}"),
         width = d.width,
@@ -5128,6 +5219,40 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn a_placed_texture_found_is_kept_by_its_thread_alone() {
+        // (Not with `VICTORY_TEXTURE_AT_CACHE=0`: nothing is kept then.)
+        if !texture_at_cache() {
+            return;
+        }
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 1 | (9 << 16), 98, 1, 0, 0, 0, 0];
+        let mut other = desc;
+        other[8] = 71;
+        std::thread::spawn(move || {
+            let texture = 0x1234_5000usize as This;
+            assert!(cache_found(0x8000_0000, &desc, 5).is_none());
+            cache_keep(0x8000_0000, &desc, texture, 5);
+            assert_eq!(cache_found(0x8000_0000, &desc, 5), Some(texture));
+            assert!(cache_found(0x8000_0000, &other, 5).is_none());
+            assert!(cache_found(0x8001_0000, &desc, 5).is_none());
+            // The host copied into a texture since: asked again, then kept
+            // at the new count.
+            assert!(cache_found(0x8000_0000, &desc, 6).is_none());
+            cache_keep(0x8000_0000, &desc, texture, 6);
+            assert_eq!(cache_found(0x8000_0000, &desc, 6), Some(texture));
+            // Full: started anew, the latest kept.
+            for i in 0..FOUND_PLACED_MOST as u64 {
+                cache_keep(0x1_0000_0000 + (i << 16), &desc, texture, 6);
+            }
+            assert!(cache_found(0x8000_0000, &desc, 6).is_none());
+            assert_eq!(cache_found(0x1_0000_0000 + ((FOUND_PLACED_MOST as u64 - 1) << 16), &desc, 6), Some(texture));
+        })
+        .join()
+        .unwrap();
+        // Another thread found nothing yet.
+        assert!(std::thread::spawn(move || cache_found(0x8000_0000, &desc, 5).is_none()).join().unwrap());
+    }
 
     #[test]
     fn unregistering_page_pools_reclaims_their_records() {
