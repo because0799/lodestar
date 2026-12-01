@@ -4829,11 +4829,19 @@ impl State {
     /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
     /// those rays keep what the screen-space passes found. Water's are kept: without them its
     /// reflections hold earlier frames' bytes.
+    ///
+    /// Only while the title's rays find nothing: with the structure builder running
+    /// (`crate::pipeline::builder_runs`) the rays that reach this program are the ones that left
+    /// the scene, the sky is theirs, and the program runs as the title means it (our port,
+    /// 2026-12-01: left out there, what mirrors and car paint show of the sky stayed whatever the
+    /// buffer held). The builder is asked last, for dispatches of this program alone (asking it
+    /// can make its pipelines).
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+            && !crate::pipeline::builder_runs()
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`

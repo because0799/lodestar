@@ -146,6 +146,14 @@ fn poll_f9(frame: u64) {
     }
 }
 
+/// Whether the listed frames get their op lists (`VICTORY_CAPTURE_OPS=0`:
+/// their pictures alone; anything else or unset: with op lists, as before).
+#[cfg(feature = "diagnostics")]
+fn ops_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CAPTURE_OPS").is_none_or(|v| v != "0"))
+}
+
 /// With a capture folder, for the frames [`listed`]: `what` is added to
 /// the frame's `frame-<n>-ops.txt`, one line per draw, dispatch, copy or
 /// drop in the order recorded (the title records on several threads, so
@@ -155,6 +163,13 @@ fn poll_f9(frame: u64) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
     use std::io::Write;
+    // `VICTORY_CAPTURE_OPS=0`: the listed frames' pictures alone. A window of
+    // every frame through a camera turn (to look at how the traced light
+    // trails, 2026-12-01) is a hundred frames and more, and an op list is
+    // 25 MB a frame and slows the frame it is written in.
+    if !ops_wanted() {
+        return;
+    }
     let frame = crate::queue::presented() + 1;
     if !listed(frame) {
         // Before the world: the last lines are kept, and written out when
