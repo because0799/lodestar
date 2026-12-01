@@ -1109,6 +1109,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
+        list.did(crate::host::Did::Barriers, None);
         if count > 0 {
             with_state(this, |_, state| state.synced());
         }
@@ -1326,6 +1327,7 @@ extern "system" fn copy_buffer_region(
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
+        list.did(crate::host::Did::BufferCopy, Some([dst as u64, dst_offset, src_offset, len]));
         buffer_copy(this, list, to, from, len as usize);
     }
     #[cfg(not(windows))]
@@ -1447,12 +1449,45 @@ fn held_levels(resource: This, texture: &windows::Win32::Graphics::Direct3D12::I
 /// other levels of it, or none.
 #[cfg(windows)]
 fn host_sub(sub: u32, first: u32, held: u32) -> Option<u32> {
+    use std::sync::atomic::Ordering::Relaxed;
     if first == 0 {
         return Some(sub);
     }
+    SUBS_HELD[0].fetch_add(1, Relaxed);
     let levels = first + held;
     let (level, layer) = (sub % levels, sub / levels);
-    (level >= first).then(|| level - first + layer * held)
+    if level < first {
+        SUBS_HELD[1].fetch_add(1, Relaxed);
+        return None;
+    }
+    Some(level - first + layer * held)
+}
+
+/// Subresources the title named in a copy, a read back or a resolve whose
+/// host copy holds only the levels from one on ([`host_sub`]); of them, levels
+/// that copy does not hold; and copies into a view placed over a destination
+/// whose host copy holds fewer levels ([`copy_texture_region`]). Since the
+/// start. Before 2026-12-01 each of these went to the host under the title's
+/// number: another level, or none.
+#[cfg(windows)]
+pub(crate) static SUBS_HELD: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// For the frame lines: what [`SUBS_HELD`], [`WHOLE_BY_LEVELS`] and the copies
+/// left out count, once any of them is not 0.
+#[cfg(windows)]
+pub(crate) fn copies_line() -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [named, missing, twins] = [0, 1, 2].map(|i| SUBS_HELD[i].load(Relaxed));
+    let (whole, refused, unfit) =
+        (WHOLE_BY_LEVELS.load(Relaxed), COPIES_REFUSED.load(Relaxed), crate::texture::COPIES_UNFIT.load(Relaxed));
+    (named + twins + whole + refused + unfit != 0).then(|| {
+        format!(
+            "texture copies of the title's into host copies that hold fewer levels, since the start: {named} subresources named as \
+             the host copy has them ({missing} of levels it does not hold), {twins} copies into views placed over a destination, \
+             {whole} whole copies done level by level; {refused} copies left out as the host would refuse them, {unfit} uploads \
+             that did not fit"
+        )
+    })
 }
 
 /// A whole copy of title texture `src` into `dst` whose host copies (`from`,
@@ -1651,9 +1686,16 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             if alike {
+                list.did(crate::host::Did::WholeCopy, Some([dst as u64, src as u64, 0, 0]));
                 // SAFETY: an open list and live textures of one shape.
                 unsafe { list.list.CopyResource(to, from) };
-            } else if copy_levels_held(list, dst, to, src, from) == 0 {
+            } else if match copy_levels_held(list, dst, to, src, from) {
+                0 => true,
+                levels => {
+                    list.did(crate::host::Did::WholeCopy, Some([dst as u64, src as u64, u64::from(levels), 0]));
+                    false
+                }
+            } {
                 copy_left_out(
                     &format!(
                         "a whole copy between host textures that are not alike: {}x{}x{} with {} levels into {}x{}x{} with {}",
@@ -1937,6 +1979,20 @@ extern "system" fn copy_texture_region(
                 copy_left_out(&why, dst.resource, src.resource);
                 return;
             }
+            // Out of a buffer: the footprint's texels (or the box out of
+            // them) lie inside the level too, as the host asks.
+            if src.kind == FOOTPRINT
+                && let Ok(into) = copy_extent(to, sub)
+                && let Some(why) = region_refusal(
+                    into,
+                    src.footprint.texels(),
+                    [x, y, z],
+                    cut.map(|b| [b.left, b.top, b.front, b.right, b.bottom, b.back]),
+                )
+            {
+                copy_left_out(&format!("out of a buffer's footprint: {why} (destination subresource {sub})"), dst.resource, src.resource);
+                return;
+            }
         }
         ensure_state(list, dst.resource, COPY_DEST);
         #[cfg(feature = "diagnostics")]
@@ -1963,6 +2019,16 @@ extern "system" fn copy_texture_region(
         }
         const _: () =
             assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+        {
+            let corner = u64::from(x) << 32 | u64::from(y);
+            let (kind, third) = if src.kind == FOOTPRINT {
+                let texels = src.footprint.texels();
+                (crate::host::Did::Upload, texels[0] << 32 | texels[1])
+            } else {
+                (crate::host::Did::TextureCopy, from.footprint.offset)
+            };
+            list.did(kind, Some([dst.resource as u64, to_location.footprint.offset, third, corner]));
+        }
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's (same layout).
         unsafe {
@@ -2001,6 +2067,9 @@ extern "system" fn copy_texture_region(
             // region the host would refuse, gets no copy. (The title's
             // number went to it as it was: the list then did not close.)
             let (first, held) = held_levels(twin, other);
+            if first != 0 {
+                SUBS_HELD[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if level < first {
                 continue;
             }
@@ -2015,6 +2084,10 @@ extern "system" fn copy_texture_region(
             let mut location = dst;
             location.resource = other.as_raw().cast_const().cast();
             location.footprint.offset = u64::from(twin_sub);
+            list.did(
+                crate::host::Did::TwinCopy,
+                Some([twin as u64, u64::from(twin_sub), from.footprint.offset, u64::from(x) << 32 | u64::from(y)]),
+            );
             // SAFETY: as above; the twin is laid out as the destination.
             unsafe {
                 list.list.CopyTextureRegion(
@@ -2103,6 +2176,10 @@ fn read_back(
             src.resource, src.footprint.offset as u32, dst.resource, dst.footprint.offset
         )
     });
+    {
+        let texels = dst.footprint.texels();
+        list.did(crate::host::Did::ReadBack, Some([src.resource as u64, u64::from(sub), texels[0] << 32 | texels[1], bytes]));
+    }
     // SAFETY: an open list; both locations in the host's layout (asserted
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
@@ -2188,6 +2265,7 @@ extern "system" fn resolve(
         crate::texture::host_write_listed(list, dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
+        list.did(crate::host::Did::Resolve, Some([dst as u64, u64::from(to_sub), u64::from(from_sub), u64::from(format)]));
         // SAFETY: an open list and live textures; the subresources are the
         // host's own and the region is inside both.
         unsafe {
@@ -2295,6 +2373,7 @@ extern "system" fn clear_rtv(
                     State(RENDER_TARGET as i32),
                 )]);
             }
+            list.did(crate::host::Did::TargetClear, Some([handle, u64::from(count), 0, 0]));
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
     }
@@ -2343,6 +2422,7 @@ extern "system" fn clear_dsv(
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let dsv = host.dsv(texture, record.depth_desc().as_ref());
+        list.did(crate::host::Did::DepthClear, Some([handle, u64::from(flags), u64::from(count), 0]));
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list
@@ -2590,6 +2670,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && dst != 0
         && src != 0
     {
+        list.did(crate::host::Did::MemoryCopy, Some([dst, src, len, 0]));
         let len = len as usize;
         if list.place_copy(dst as usize, src as usize, len) {
             with_state(this, |_, state| state.copied());
@@ -4051,6 +4132,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         }
         if let Some(list) = host_list(this) {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+            list.did(crate::host::Did::BarrierGroups, None);
             with_state(this, |_, state| state.synced());
             if !crate::host::place::narrow_groups() && !group_waits(writes) {
                 return;

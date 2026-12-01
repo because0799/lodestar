@@ -232,16 +232,19 @@ fn wanted_of(pages: &[u64], a_frame: usize, mut look: impl FnMut(u64) -> Option<
 }
 
 /// Whether an arena is its copy's CPU side, so that the PC's memory holds it
-/// once (`VICTORY_ARENA_OWN=1`). Off, as before: twice, the arena and a CPU
-/// side of the same 64 MiB that the refresh compares with it word by word
-/// (about 1.8 GB of the PC's memory in the first room with ray tracing,
-/// 2026-12-01). Not with the upload checker, which reads CPU sides as buffers.
+/// once (on; `VICTORY_ARENA_OWN=0`: twice, as before, the arena and a CPU
+/// side of the same 64 MiB that the refresh compares with it word by word).
+/// Measured on 2026-12-01 in the first room with ray tracing, 28 arenas, two
+/// pairs: 29.2 to 27.4 GB of RAM held, 9.9 to 8.0 GB of memory shared with
+/// the card, the frame's time the same; the saved frames of the cafe, the
+/// cell and the street right with it. Not with the upload checker, which
+/// reads CPU sides as buffers.
 fn arena_own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_ARENA_OWN").is_some_and(|v| v == "1") && !crate::host::upcheck::on();
+        let on = std::env::var_os("VICTORY_ARENA_OWN").is_none_or(|v| v != "0") && !crate::host::upcheck::on();
         if on {
-            tracing::info!("title memory by address: an arena is its copy's CPU side, held once in the PC's memory (VICTORY_ARENA_OWN=1)");
+            tracing::info!("title memory by address: an arena is its copy's CPU side, held once in the PC's memory (VICTORY_ARENA_OWN=0: twice)");
         }
         on
     })

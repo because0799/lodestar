@@ -2014,6 +2014,45 @@ const BATCH_SPARES_KEPT: usize = 512;
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
 
+/// What a title call recorded into a host list ([`HostList::did`]), for the
+/// report of a list that does not close.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum Did {
+    TextureCopy = 0,
+    Upload = 1,
+    ReadBack = 2,
+    WholeCopy = 3,
+    BufferCopy = 4,
+    MemoryCopy = 5,
+    Resolve = 6,
+    TargetClear = 7,
+    DepthClear = 8,
+    Barriers = 9,
+    BarrierGroups = 10,
+    TwinCopy = 11,
+}
+
+/// [`Did`]'s kinds by their numbers: what each is called in the report, and
+/// what the four numbers of a call are.
+const DID: [(&str, &str); 12] = [
+    ("texture copies", "destination, its host subresource, the source's, corner x and y"),
+    ("uploads from a buffer", "destination, its host subresource, footprint width and height, corner x and y"),
+    ("read-backs", "source, its host subresource, footprint width and height, bytes"),
+    ("whole copies", "destination, source, levels copied one by one, 0"),
+    ("buffer copies", "destination, its offset, the source's offset, bytes"),
+    ("memory copies", "destination, source, bytes, 0"),
+    ("resolves", "destination, its host subresource, the source's, format"),
+    ("target clears", "view, rectangles, 0, 0"),
+    ("depth clears", "view, flags, rectangles, 0"),
+    ("barrier calls", ""),
+    ("barrier group calls", ""),
+    ("copies into views placed over a destination", "the view's texture, its host subresource, the source's, corner x and y"),
+];
+
+/// Calls [`HostList::did`] keeps with their numbers.
+const DID_KEPT: usize = 24;
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     /// Its command allocator and when it was made ([`now_ms`]): with
@@ -2088,6 +2127,11 @@ pub(crate) struct HostList {
     epoch: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
+    /// What the title's calls recorded into the list since its reset, by kind
+    /// ([`Did`]), and the last of them that gave numbers: said when the list
+    /// does not close ([`HostList::did`]).
+    did: [std::sync::atomic::AtomicU32; DID.len()],
+    did_last: Mutex<std::collections::VecDeque<(u8, [u64; 4])>>,
     /// The run of indirect executions the list's last one belongs to
     /// ([`crate::indirect::merge`]), and its execution if it is held back.
     indirect_run: Mutex<Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>>,
@@ -7329,6 +7373,8 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
+                did: Default::default(),
+                did_last: Mutex::default(),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
                 has_placed: std::sync::atomic::AtomicBool::new(false),
@@ -10484,6 +10530,7 @@ impl HostList {
                     self.has_prelude_uploads.load(Ordering::Relaxed),
                     self.crumbs.said(64).unwrap_or_else(|| "no crumbs (VICTORY_CRUMBS=1 keeps its draws and dispatches)".to_owned()),
                 );
+                tracing::error!("the list that did not close: {}", self.did_said());
             }
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
@@ -10736,6 +10783,10 @@ impl HostList {
         }
         self.recycle_read_backs();
         self.deferred().clear();
+        for kind in &self.did {
+            kind.store(0, Ordering::Relaxed);
+        }
+        self.did_last.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -10848,6 +10899,49 @@ impl HostList {
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// A title call recorded work of `kind` into the list; `numbers` say
+    /// which (kept for the last [`DID_KEPT`] calls that give any). For the
+    /// one thing a list that does not close can still tell: the host names
+    /// the command it refused to the debug layer alone.
+    pub(crate) fn did(&self, kind: Did, numbers: Option<[u64; 4]>) {
+        self.did[kind as usize].fetch_add(1, Ordering::Relaxed);
+        if let Some(numbers) = numbers {
+            let mut last = self.did_last.lock().unwrap_or_else(|e| e.into_inner());
+            if last.len() >= DID_KEPT {
+                last.pop_front();
+            }
+            last.push_back((kind as u8, numbers));
+        }
+    }
+
+    /// What [`HostList::did`] counted since the list's reset, and the last
+    /// calls with their numbers, oldest first.
+    fn did_said(&self) -> String {
+        let counts: Vec<String> = self
+            .did
+            .iter()
+            .zip(DID)
+            .filter_map(|(n, (name, _))| {
+                let n = n.load(Ordering::Relaxed);
+                (n != 0).then(|| format!("{n} {name}"))
+            })
+            .collect();
+        if counts.is_empty() {
+            return "the title's calls recorded no copy, resolve, clear or barrier into it since its reset".to_owned();
+        }
+        let last: Vec<String> = self
+            .did_last
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|&(kind, n)| {
+                let (name, numbers) = DID[kind as usize];
+                format!("{name} ({numbers}) {:#x} {:#x} {:#x} {:#x}", n[0], n[1], n[2], n[3])
+            })
+            .collect();
+        format!("the title's calls recorded into it since its reset: {}; the last, oldest first: {}", counts.join(", "), last.join("; "))
     }
 
     /// A title call that may record into the list (all but indirect
@@ -15124,6 +15218,9 @@ impl Meter {
                         / crate::resource::SWEPT_US[0].load(Ordering::Relaxed).max(1) as f64,
                     crate::resource::SWEPT_US[2].load(Ordering::Relaxed) as f64 / 1e3
                 );
+            }
+            if let Some(line) = crate::list::copies_line() {
+                tracing::info!("{line}");
             }
             // `SLOT_EVICT` and `SLOT_STATE` were counted but never said: whether
             // the memory stack's eviction frees anything on a small card was not
