@@ -7029,6 +7029,13 @@ impl Shadow {
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
+        // Its own source: the bytes are where they are to be, and what
+        // changed in them is said by who writes them ([`Shadow::put_own`]).
+        // (No caller comes here for such a copy but [`send_copied`], if a
+        // copy command of the title's ever named an arena's memory.)
+        if self.own {
+            return 0;
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
