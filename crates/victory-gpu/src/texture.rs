@@ -656,9 +656,60 @@ thread_local! {
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Calls `f` with `size` bytes of this thread's read buffer (their
-/// contents are whatever the last texture left).
+/// The largest read a thread's own buffer ([`READ`]) serves; a larger one
+/// borrows a buffer from [`BIG_READS`].
+const READ_KEPT: usize = 4 << 20;
+
+/// Read buffers for textures of more than [`READ_KEPT`] bytes, for all
+/// threads together; at most [`BIG_READS_KEPT`] are kept.
+///
+/// Every thread that reads textures kept its buffer at the size of the
+/// largest texture it ever read: 16 to 48 MB each on fourteen threads, 225
+/// MB of the layer's heap in the first room (2026-12-01, the heap by site:
+/// `unchanged` 126 MB in 8 blocks, `Staging::refresh` 100 MB in 8). A read
+/// that large is rare; the buffers it needs are lent for its time.
+/// `VICTORY_READ_STOCK=0`: each thread keeps its own at any size, as before.
+static BIG_READS: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+const BIG_READS_KEPT: usize = 3;
+
+fn read_stock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READ_STOCK").is_none_or(|v| v != "0"))
+}
+
+/// Of the kept buffers' sizes `kept`: which one a read of `size` bytes
+/// takes: the smallest that holds it, else the largest (it grows); none if
+/// none is kept.
+fn big_read_for(kept: &[usize], size: usize) -> Option<usize> {
+    let fits = kept.iter().enumerate().filter(|(_, len)| **len >= size).min_by_key(|(_, len)| **len);
+    fits.or_else(|| kept.iter().enumerate().max_by_key(|(_, len)| **len)).map(|(i, _)| i)
+}
+
+/// Calls `f` with `size` bytes of this thread's read buffer, or of a lent
+/// one for a large read (their contents are whatever the last texture
+/// left).
 fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    if size > READ_KEPT && read_stock() {
+        let mut read = {
+            let mut stock = BIG_READS.lock().unwrap_or_else(|e| e.into_inner());
+            let sizes: Vec<usize> = stock.iter().map(Vec::len).collect();
+            big_read_for(&sizes, size).map(|i| stock.swap_remove(i)).unwrap_or_default()
+        };
+        if read.len() < size {
+            read.resize(size, 0);
+        }
+        let out = f(&mut read[..size]);
+        let mut stock = BIG_READS.lock().unwrap_or_else(|e| e.into_inner());
+        if stock.len() < BIG_READS_KEPT {
+            stock.push(read);
+        } else if let Some(smallest) = stock.iter_mut().min_by_key(|kept| kept.len())
+            && smallest.len() < read.len()
+        {
+            // (The larger ones stay: they serve every size.)
+            *smallest = read;
+        }
+        return out;
+    }
     READ.with(|read| {
         let mut read = read.borrow_mut();
         if read.len() < size {
@@ -3685,6 +3736,17 @@ mod partial_tests {
 
 #[cfg(test)]
 mod alias_copy_tests {
+    /// A large read takes the smallest kept buffer that holds it, else the
+    /// largest (which grows), and nothing where none is kept.
+    #[test]
+    fn a_large_read_takes_the_kept_buffer_that_fits_best() {
+        assert_eq!(super::big_read_for(&[], 5 << 20), None);
+        assert_eq!(super::big_read_for(&[8 << 20, 24 << 20, 16 << 20], 12 << 20), Some(2));
+        assert_eq!(super::big_read_for(&[8 << 20, 24 << 20, 16 << 20], 5 << 20), Some(0));
+        // None holds it: the largest is taken and grows.
+        assert_eq!(super::big_read_for(&[8 << 20, 24 << 20, 16 << 20], 40 << 20), Some(1));
+    }
+
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 

@@ -507,7 +507,19 @@ impl List {
             Some(name) => format!("pipeline {name}"),
             None => format!("a pipeline never named ({pso:#x})"),
         };
-        let mut text = format!("list {}: {} draws and dispatches recorded since its reset, the last {}:", self.number, ops.len(), ops.len().min(most));
+        // (The ring holds the last `OPS_LEN` operations of all lists: of a
+        // recording that others wrote far past, the earliest are forgotten.)
+        let forgotten = recorded().wrapping_sub(first) as usize >= OPS_LEN || span as usize >= OPS_LEN;
+        let mut text = if forgotten {
+            format!(
+                "list {}: {} draws and dispatches still remembered of its recording since its reset (the earliest are forgotten), the last {}:",
+                self.number,
+                ops.len(),
+                ops.len().min(most)
+            )
+        } else {
+            format!("list {}: {} draws and dispatches recorded since its reset, the last {}:", self.number, ops.len(), ops.len().min(most))
+        };
         for o in &ops[ops.len().saturating_sub(most)..] {
             text.push_str("\n    ");
             text.push_str(&o.text(&name));

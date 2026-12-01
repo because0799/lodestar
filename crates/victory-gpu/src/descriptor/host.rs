@@ -3015,7 +3015,10 @@ fn dynamic_slots(count: u32, null: u32, requested: Option<u32>) -> u32 {
 /// ([`HostHeap::null_given_back`]).
 struct NullStrip {
     _heap: ID3D12DescriptorHeap,
+    /// [`NullStrip::LEN`] null views, as [`null_view`] makes them.
     start: D3D12_CPU_DESCRIPTOR_HANDLE,
+    /// As many null buffer views ([`null_buffer_view`]), for raw twins.
+    buffers: D3D12_CPU_DESCRIPTOR_HANDLE,
 }
 
 // SAFETY: a descriptor heap (free-threaded) that is only read after it is made.
@@ -3033,21 +3036,26 @@ impl NullStrip {
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: Self::LEN,
+                    NumDescriptors: 2 * Self::LEN,
                     ..Default::default()
                 })
                 .ok()?;
             let start = heap.GetCPUDescriptorHandleForHeapStart();
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            let buffers = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + (Self::LEN * step) as usize };
             null_view(start);
-            let mut filled = 1;
-            while filled < Self::LEN {
-                let n = filled.min(Self::LEN - filled);
-                let to = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + (filled * step) as usize };
-                device.CopyDescriptorsSimple(n, to, start, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                filled += n;
+            null_buffer_view(buffers);
+            // Each half filled from its first view, doubling.
+            for half in [start, buffers] {
+                let mut filled = 1;
+                while filled < Self::LEN {
+                    let n = filled.min(Self::LEN - filled);
+                    let to = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: half.ptr + (filled * step) as usize };
+                    device.CopyDescriptorsSimple(n, to, half, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    filled += n;
+                }
             }
-            Some(NullStrip { _heap: heap, start })
+            Some(NullStrip { _heap: heap, start, buffers })
         }
     }
 }
@@ -3134,7 +3142,7 @@ fn dangling(device: &ID3D12Device) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
             filled += n;
         }
         drop(buffer);
-        NullStrip { _heap: heap, start }
+        NullStrip { _heap: heap, start, buffers: start }
     };
     let start = made.start;
     strips.push((made, std::time::Instant::now()));
@@ -5100,7 +5108,24 @@ impl HostHeap {
             }
             for slot in index..index + run {
                 self.write_stride(slot, 0);
-                self.clear_twin(slot);
+            }
+            // Their raw twins, on a host that has them: null buffer views,
+            // copied the same way (`clear_twin` would wait for flights and
+            // make a view for each, under the allocator's lock).
+            if self.raw != 0 {
+                let mut done = 0;
+                while done < run {
+                    let k = NullStrip::LEN.min(run - done);
+                    let to = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + (self.raw + index + done) as usize * self.step as usize };
+                    // SAFETY: the twins of the slots above, the giving list's alone; the strip's own slots.
+                    unsafe { host.device.CopyDescriptorsSimple(k, to, strip.buffers, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+                    done += k;
+                }
+                for slot in index..index + run {
+                    if let Some(made) = self.twins.get(slot as usize) {
+                        made.store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
             }
             nulled += run;
             first = last;

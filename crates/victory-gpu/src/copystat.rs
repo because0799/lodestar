@@ -540,6 +540,8 @@ mod sites {
     use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
     const SITES: usize = 2048;
+    /// Places looked at for a stack's site.
+    const PROBE: usize = 96;
     const FRAMES: usize = 10;
     /// With `VICTORY_HEAP_SITES=all`: blocks from this size on are all
     /// counted, and of the smaller ones one for as many bytes allocated.
@@ -636,7 +638,10 @@ mod sites {
         let hash = hash.max(1);
         let mut i = hash as usize % SITES;
         let mut site = None;
-        for _ in 0..SITES {
+        // (A short look: with the table full, a stack it does not hold is
+        // given up at once and not looked for through all of it at every
+        // allocation.)
+        for _ in 0..PROBE {
             let known = HASH[i].load(Relaxed);
             if known == hash {
                 site = Some(i);
@@ -667,7 +672,9 @@ mod sites {
         let first = place(at as usize);
         for k in 0..REACH {
             let slot = (first + k) & (SLOTS - 1);
-            if AT[slot].compare_exchange(0, at as usize, Relaxed, Relaxed).is_ok() {
+            // (Acquire against the release in `gone`: what that one read of the
+            // place's site and weight lies before what is stored here.)
+            if AT[slot].compare_exchange(0, at as usize, std::sync::atomic::Ordering::Acquire, Relaxed).is_ok() {
                 OF[slot].store(site as u32, Relaxed);
                 WEIGHT[slot].store(weight, Relaxed);
                 BYTES[site].fetch_add(weight, Relaxed);
@@ -694,7 +701,7 @@ mod sites {
                 // (Its site first: the place is free for another block from the next line on.)
                 let site = OF[slot].load(Relaxed) as usize;
                 let weight = WEIGHT[slot].load(Relaxed);
-                AT[slot].store(0, Relaxed);
+                AT[slot].store(0, std::sync::atomic::Ordering::Release);
                 BYTES[site].fetch_sub(weight, Relaxed);
                 BLOCKS[site].fetch_sub(1, Relaxed);
                 return;

@@ -1345,11 +1345,36 @@ const BUFFER_MOST: u64 = 4 << 20;
 /// commit charge (a log of 2026-11-28 had 674 MB of it left).
 const BUFFERS_KEPT: usize = 2;
 
+/// The largest SHARED buffer cut from a block (`VICTORY_SHARED_POOL_MOST_MB`,
+/// 4 to 32; unset: [`BUFFER_MOST`]). A window of title memory asked for
+/// without a length is 4 MiB and 2 MiB of reach: 6 MiB, so each of the 868
+/// alive in the first room (5.2 GB) is an allocation of its own, made on the
+/// thread that asks (0.77 ms each, 1,525 in a run of 200 s) and unmapped
+/// when it goes; what a shader reads past a view's end then lies in memory
+/// given back (`crate::host::keep_freed`). With 8 they are pieces of blocks:
+/// a block stays mapped while any piece of it is taken, and a window that
+/// goes leaves its place to the next. (A trial setting until runs have
+/// shown what the blocks hold beside the windows.)
+fn shared_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let said = std::env::var("VICTORY_SHARED_POOL_MOST_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        match said {
+            Some(mb) => {
+                let most = mb.clamp(4, 32) << 20;
+                tracing::info!(mb = most >> 20, "shared buffers up to this size are cut from blocks (VICTORY_SHARED_POOL_MOST_MB)");
+                most
+            }
+            None => BUFFER_MOST,
+        }
+    })
+}
+
 /// The piece a buffer of `size` bytes takes in a block: buffers lie at
-/// multiples of 64 KiB. `None`: larger than [`BUFFER_MOST`], not cut from
-/// a block.
-fn buffer_piece(size: u64) -> Option<u64> {
-    (size <= BUFFER_MOST).then(|| size.max(1).next_multiple_of(u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)))
+/// multiples of 64 KiB. `None`: larger than `most` ([`BUFFER_MOST`], or
+/// [`shared_most`] for shared buffers), not cut from a block.
+fn buffer_piece(size: u64, most: u64) -> Option<u64> {
+    (size <= most).then(|| size.max(1).next_multiple_of(u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)))
 }
 
 /// Where a buffer of [`cpu_buffer`] lies.
@@ -1375,7 +1400,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
         return None;
     }
     const ALIGN: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
-    let len = buffer_piece(size)?;
+    let len = buffer_piece(size, if kind == CpuBuffer::Shared { shared_most() } else { BUFFER_MOST })?;
     let pool = match kind {
         CpuBuffer::Upload => &UPLOADS,
         CpuBuffer::Shared => &SHARED,
@@ -1464,13 +1489,16 @@ mod tests {
     /// What size of buffer is cut from a block, and the piece it takes.
     #[test]
     fn buffers_up_to_four_mib_are_cut_at_multiples_of_64_kib() {
-        assert_eq!(buffer_piece(0), Some(64 << 10));
-        assert_eq!(buffer_piece(1), Some(64 << 10));
-        assert_eq!(buffer_piece(64 << 10), Some(64 << 10));
-        assert_eq!(buffer_piece((64 << 10) + 1), Some(128 << 10));
-        assert_eq!(buffer_piece(BUFFER_MOST), Some(BUFFER_MOST));
-        assert_eq!(buffer_piece(BUFFER_MOST + 1), None);
-        assert_eq!(buffer_piece(64 << 20), None);
+        assert_eq!(buffer_piece(0, BUFFER_MOST), Some(64 << 10));
+        assert_eq!(buffer_piece(1, BUFFER_MOST), Some(64 << 10));
+        assert_eq!(buffer_piece(64 << 10, BUFFER_MOST), Some(64 << 10));
+        assert_eq!(buffer_piece((64 << 10) + 1, BUFFER_MOST), Some(128 << 10));
+        assert_eq!(buffer_piece(BUFFER_MOST, BUFFER_MOST), Some(BUFFER_MOST));
+        assert_eq!(buffer_piece(BUFFER_MOST + 1, BUFFER_MOST), None);
+        assert_eq!(buffer_piece(64 << 20, BUFFER_MOST), None);
+        // A window of 4 MiB and its reach, with the larger limit for shared buffers.
+        assert_eq!(buffer_piece(6 << 20, 8 << 20), Some(6 << 20));
+        assert_eq!(buffer_piece(6 << 20, BUFFER_MOST), None);
     }
 
     /// Upload and shared buffers cut from blocks: apart, mapped, all zeros

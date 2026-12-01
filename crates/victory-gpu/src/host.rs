@@ -7191,7 +7191,12 @@ impl Host {
                     let list: ID3D12GraphicsCommandList =
                         device.CreateCommandList1(0, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_FLAG_NONE)?;
                     let loan = allocs::open(&self.device)?;
-                    list.Reset(loan.allocator(), None)?;
+                    if let Err(e) = list.Reset(loan.allocator(), None) {
+                        // (Back to the stock, its count as it was.)
+                        allocs::closed(&loan);
+                        allocs::done(loan);
+                        return Err(e);
+                    }
                     (None, list, Some(loan))
                 }
                 None => {
@@ -8775,6 +8780,20 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
+        // With shared allocators a list of the title's submitted again
+        // without a reset holds a host list from the pool, closed and never
+        // opened ([`HostList::idle`]): the object still stands for what it
+        // recorded last, in an allocator that has moved on, and must not be
+        // handed to the card. It runs as nothing, as the empty list it was
+        // before did (`crate::list::detach` leaves such a list out the same
+        // way; the paths that run at once come through here).
+        if runs.iter().any(|run| run.idle()) {
+            let runs: Vec<&HostList> = runs.iter().copied().filter(|run| !run.idle()).collect();
+            if !runs.is_empty() {
+                let _ = self.submit(&runs, &[], false, false);
+            }
+            return;
+        }
         let _ = self.submit(runs, &[], false, false);
     }
 
@@ -10447,6 +10466,15 @@ impl HostList {
     pub(crate) fn leave_open(&self) {
         if !fresh_open() {
             self.close();
+            // With shared allocators: a list made new (the pool was empty)
+            // is open on an allocator, and closed here it would keep its
+            // hold on it, with an empty recording, until the title resets
+            // its list; the allocator could not be reset for as long. It
+            // gives the hold up and waits as a list from the pool does.
+            if allocs::on() {
+                self.reopen(false);
+                self.meter.store(u32::MAX, Ordering::Relaxed);
+            }
             return;
         }
         // (The marks first: a reset that sees the list left open sees them.)
