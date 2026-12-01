@@ -187,7 +187,11 @@ fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted
         let (buffer, data) = host.shared_buffer(size)?;
         return Some((buffer, data, None));
     }
-    let (buffer, data) = host.shared_buffer(size)?;
+    // (One a window that went left behind, if any: `SIDE_STOCK`.)
+    let (buffer, data) = match stocked_side(size) {
+        Some(side) => side,
+        None => host.shared_buffer(size)?,
+    };
     Some(match make_card(size) {
         Some(gpu) => (gpu, data, Some(CardCpu::Shared(buffer))),
         None => (buffer, data, None),
@@ -4562,7 +4566,143 @@ impl Drop for Shadow {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
         }
+        // A window's CPU side that is an allocation of its own stays for the
+        // next window of its size ([`SIDE_STOCK`]).
+        if window && !self.mapped {
+            let side = match &self.card {
+                Some(card) if card.arena == Arena::No => card.staging.shared(),
+                Some(_) => None,
+                None => Some(&self.buffer),
+            };
+            if let Some(side) = side {
+                stock_side(side, self.data, self.len);
+            }
+        }
     }
+}
+
+/// The CPU sides of windows of title memory that went, for the next windows
+/// of their size ([`stock_side`], [`stocked_side`]): the buffer, its
+/// mapping, its bytes, and when it came ([`crate::host::now_ms`]).
+///
+/// A window asked for without a length is 4 MiB and its reach, 6 MiB: too
+/// large for the blocks shared buffers are cut from, so each is an
+/// allocation of its own, made (and made resident) on the thread that
+/// records the draw that asks: 1,474 in a run of 160 s, 0.56 ms each, and
+/// at a scene cut hundreds in one frame (2026-12-01, "new memory waited for"
+/// by site: `made_window` 825 ms). The windows that go are as many. One that
+/// goes leaves its CPU side here, zeroed by the thread that releases it (a
+/// window starts as zeros), and the next window of that size takes it:
+/// nothing is made, nothing waited for, and the memory stays where shaders
+/// that read past a view still find memory.
+/// `VICTORY_WINDOW_STOCK` buffers at most (48: 288 MB; 0: none, as before);
+/// one that waited [`SIDE_STOCK_MS`] goes at the next sweep.
+static SIDE_STOCK: Mutex<Vec<StockedSide>> = Mutex::new(Vec::new());
+
+struct StockedSide {
+    buffer: ID3D12Resource,
+    data: usize,
+    len: u64,
+    since: u64,
+}
+
+// SAFETY: a D3D12 buffer (free-threaded) and the address of its mapping,
+// which nothing else uses while it is here.
+unsafe impl Send for StockedSide {}
+
+/// How long a CPU side waits in [`SIDE_STOCK`] before it is let go.
+const SIDE_STOCK_MS: u64 = 30_000;
+
+/// Since the last frame line: sides kept, taken, let go for age, and windows'
+/// sides that found the stock full.
+static SIDE_STOCK_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn side_stock_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("VICTORY_WINDOW_STOCK").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(48))
+}
+
+/// Whether a shared buffer of `len` bytes is one [`SIDE_STOCK`] takes: an
+/// allocation of its own (not a piece of a block), of a window's size.
+fn side_stocked_size(len: u64) -> bool {
+    len > 0 && len <= 16 << 20 && !crate::pool::shared_is_cut(len)
+}
+
+/// The CPU side `buffer` (mapped at `data`, `len` bytes) of a window that
+/// goes: kept if the stock has room and nothing else holds the buffer.
+/// Called where the window is dropped: after its wait for the submissions
+/// that could read it (`crate::host::retire`), on the thread that releases.
+fn stock_side(buffer: &ID3D12Resource, data: *mut u8, len: u64) {
+    let most = side_stock_most();
+    if most == 0 || data.is_null() || !side_stocked_size(len) || crate::host::references(buffer) != 1 {
+        return;
+    }
+    if SIDE_STOCK.lock().unwrap_or_else(|e| e.into_inner()).len() >= most {
+        SIDE_STOCK_STATS[3].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    // SAFETY: the buffer's whole mapping; the window that wrote it is going
+    // and nothing else names the buffer.
+    unsafe { std::ptr::write_bytes(data, 0, len as usize) };
+    let mut stock = SIDE_STOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if stock.len() >= most {
+        SIDE_STOCK_STATS[3].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    stock.push(StockedSide { buffer: buffer.clone(), data: data as usize, len, since: crate::host::now_ms() });
+    SIDE_STOCK_STATS[0].fetch_add(1, Ordering::Relaxed);
+}
+
+/// A shared buffer of exactly `len` bytes from [`SIDE_STOCK`], mapped and
+/// all zeros, as `Host::shared_buffer` would make one.
+fn stocked_side(len: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if side_stock_most() == 0 || !side_stocked_size(len) {
+        return None;
+    }
+    let mut stock = SIDE_STOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // (The one that came last: its memory is the warmest.)
+    let at = stock.iter().rposition(|side| side.len == len)?;
+    let side = stock.swap_remove(at);
+    SIDE_STOCK_STATS[1].fetch_add(1, Ordering::Relaxed);
+    Some((side.buffer, side.data as *mut u8))
+}
+
+/// Lets the sides go that waited [`SIDE_STOCK_MS`] ([`let_go_idle`]'s
+/// sweep): to the thread that releases, not here.
+fn trim_side_stock() {
+    let now = crate::host::now_ms();
+    let old: Vec<StockedSide> = {
+        let mut stock = SIDE_STOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if stock.iter().all(|side| now.saturating_sub(side.since) < SIDE_STOCK_MS) {
+            return;
+        }
+        let (old, kept): (Vec<StockedSide>, Vec<StockedSide>) =
+            std::mem::take(&mut *stock).into_iter().partition(|side| now.saturating_sub(side.since) >= SIDE_STOCK_MS);
+        *stock = kept;
+        old
+    };
+    SIDE_STOCK_STATS[2].fetch_add(old.len() as u64, Ordering::Relaxed);
+    for side in old {
+        crate::host::retire_resource(side.buffer);
+    }
+}
+
+/// For the frame-rate line: [`SIDE_STOCK`].
+pub(crate) fn side_stock_line() -> Option<String> {
+    let [kept, taken, aged, full] = [0, 1, 2, 3].map(|i| SIDE_STOCK_STATS[i].swap(0, Ordering::Relaxed));
+    let (now, bytes) = {
+        let stock = SIDE_STOCK.lock().unwrap_or_else(|e| e.into_inner());
+        (stock.len(), stock.iter().map(|side| side.len).sum::<u64>())
+    };
+    if kept + taken + aged + full == 0 && now == 0 {
+        return None;
+    }
+    Some(format!(
+        "windows' CPU sides kept for the next window (VICTORY_WINDOW_STOCK=0: none): {now} in stock ({} MB); since the last line \
+         {kept} kept, {taken} taken in place of a new buffer, {aged} let go after {} s, {full} found the stock full",
+        bytes >> 20,
+        SIDE_STOCK_MS / 1000
+    ))
 }
 
 /// Whether a copy's snapshot is kept from one submission to the next and
@@ -4974,6 +5114,7 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    trim_side_stock();
     trim_exact_pool(crate::residency::pressured());
     let_go_taken_over();
     let gone: Vec<Arc<Shadow>> = {

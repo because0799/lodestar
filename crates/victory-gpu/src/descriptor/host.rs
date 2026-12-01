@@ -3133,6 +3133,8 @@ fn dangling(device: &ID3D12Device) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
             .ok()?;
         let buffer = buffer?;
         let view = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: buffer.GetGPUVirtualAddress() + (2 << 20), SizeInBytes: 256 };
+        // (For the fault report of a loss under the trial: where its views point.)
+        tracing::info!(at = format_args!("{:#x}", view.BufferLocation), "TRIAL: slots given back from now on view 256 bytes here, memory that is given back now");
         device.CreateConstantBufferView(Some(&view), start);
         let mut filled = 1;
         while filled < NullStrip::LEN {

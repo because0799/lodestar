@@ -998,7 +998,10 @@ fn bury(finished: u64) {
     }
     let count = done.len();
     let drained = timing.map(|_| Instant::now());
-    drop(done);
+    // Released by a thread of their own ([`bury_aside`]), or here.
+    if let Some(done) = bury_aside(done) {
+        drop(done);
+    }
     if let (Some(start), Some(lock_time), Some(drained)) = (timing, lock_time, drained) {
         let total = start.elapsed();
         if total >= Duration::from_millis(5) {
@@ -1014,6 +1017,63 @@ fn bury(finished: u64) {
             );
         }
     }
+}
+
+/// Hands what waited out its submissions to a thread that does nothing but
+/// release it (`VICTORY_BURY_ASIDE=0`: released by the caller, as before);
+/// what comes back is the caller's to drop.
+///
+/// The release of a host object is a call into the driver, and of a buffer
+/// or texture with memory of its own the return of that memory: tens of
+/// microseconds to milliseconds each, thousands at a scene's start, on the
+/// thread that lands flights and tells the title the card is done. The idea
+/// and its measure are the foxhound fork's (readmet3xt-lab/foxhound,
+/// GPL-3.0-or-later, its switch of the same name, read 2026-12-01 from its
+/// README and findings, not from its source): that stage over the 60 frames
+/// of a scene's start went from 533 ms with twelve stalls of 10 to 27 ms to
+/// about 100 ms with none or one. Nothing depends on when exactly an object
+/// goes after its wait is over: later is as good.
+fn bury_aside(done: Vec<(u64, Retired)>) -> Option<Vec<(u64, Retired)>> {
+    static ASIDE: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>>> = OnceLock::new();
+    let aside = ASIDE.get_or_init(|| {
+        if std::env::var_os("VICTORY_BURY_ASIDE").is_some_and(|v| v == "0") {
+            return None;
+        }
+        let (send, receive) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+        std::thread::Builder::new()
+            .name("victory bury".into())
+            .spawn(move || {
+                for done in receive {
+                    let started = Instant::now();
+                    let count = done.len() as u64;
+                    drop(done);
+                    BURIED_ASIDE[0].fetch_add(count, Ordering::Relaxed);
+                    BURIED_ASIDE[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(send))
+    });
+    let Some(aside) = aside else {
+        return Some(done);
+    };
+    // (The thread is gone only if it could not be kept: then here, as before.)
+    aside.lock().unwrap_or_else(|e| e.into_inner()).send(done).err().map(|back| back.0)
+}
+
+/// Objects the thread of [`bury_aside`] released and the microseconds it
+/// took, since the last frame line.
+static BURIED_ASIDE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`BURIED_ASIDE`], for the frame-rate line.
+fn buried_aside_line() -> Option<String> {
+    let [count, us] = [0, 1].map(|i| BURIED_ASIDE[i].swap(0, Ordering::Relaxed));
+    (count > 0).then(|| {
+        format!(
+            "objects let go released by a thread of their own since the last line (VICTORY_BURY_ASIDE=0: by the thread that              lands flights): {count} in {:.1} ms",
+            us as f64 / 1e3
+        )
+    })
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -2700,11 +2760,14 @@ pub(crate) fn dred_any() -> bool {
 /// Whether only the faulting address of a removed device is kept
 /// (`VICTORY_D3D12_DRED=faults`): no breadcrumbs, no markers and no texts, so
 /// it costs next to nothing and can stay on while the title is played.
+/// In every build since 2026-12-01: the device is lost in release runs (5
+/// of 74 that day) and in none of the diagnostics runs beside them, and a
+/// release run said only where the card stood, not whether it had faulted
+/// and at which address. (The book of host objects, which names what lay
+/// at an address and when it went, stays the diagnostics build's.)
 pub(crate) fn dred_faults() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults")
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults"))
 }
 
 /// The lists alive while device-removed data is on, by the number their name
@@ -15033,6 +15096,12 @@ impl Meter {
                 tracing::info!("{line}");
             }
             if let Some(line) = crate::descriptor::host::released_line() {
+                tracing::info!("{line}");
+            }
+            if let Some(line) = buried_aside_line() {
+                tracing::info!("{line}");
+            }
+            if let Some(line) = crate::shadow::side_stock_line() {
                 tracing::info!("{line}");
             }
             wait_sites_line();

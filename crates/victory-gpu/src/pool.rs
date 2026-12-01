@@ -1370,6 +1370,12 @@ fn shared_most() -> u64 {
     })
 }
 
+/// Whether a shared buffer of `size` bytes is cut from a block (its memory
+/// goes back to the block when it is released, and is the block's).
+pub(crate) fn shared_is_cut(size: u64) -> bool {
+    buffers_on() && size <= shared_most()
+}
+
 /// The piece a buffer of `size` bytes takes in a block: buffers lie at
 /// multiples of 64 KiB. `None`: larger than `most` ([`BUFFER_MOST`], or
 /// [`shared_most`] for shared buffers), not cut from a block.
