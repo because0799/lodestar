@@ -1429,6 +1429,82 @@ fn region_refusal(into: [u64; 3], out_of: [u64; 3], at: [u32; 3], cut: Option<[u
     None
 }
 
+/// The first level of the title's that the host copy of title texture
+/// `resource` holds (`crate::resource::HostTexture::base`; 0: all, or no
+/// copy made), and how many levels a layer has in host texture `texture`.
+#[cfg(windows)]
+fn held_levels(resource: This, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> (u32, u32) {
+    let first = crate::resource::made_copy(resource).map_or(0, |copy| copy.base);
+    // SAFETY: a live texture.
+    (first, u32::from(unsafe { texture.GetDesc() }.MipLevels).max(1))
+}
+
+/// The host's number for the title's subresource `sub`, in a host copy that
+/// holds the title's levels from `first` on, `held` of them a layer: none if
+/// the copy does not hold that level. (With `first` 0 the title's own
+/// number.) A host copy of a placed texture made of the levels views showed
+/// has fewer levels than the title's texture, and the title's numbers named
+/// other levels of it, or none.
+#[cfg(windows)]
+fn host_sub(sub: u32, first: u32, held: u32) -> Option<u32> {
+    if first == 0 {
+        return Some(sub);
+    }
+    let levels = first + held;
+    let (level, layer) = (sub % levels, sub / levels);
+    (level >= first).then(|| level - first + layer * held)
+}
+
+/// A whole copy of title texture `src` into `dst` whose host copies (`from`,
+/// `to`) are not of one shape: each level both hold is copied by itself, for
+/// every layer both have; what the host would refuse is left out and said.
+/// How many levels were copied.
+#[cfg(windows)]
+fn copy_levels_held(
+    list: &crate::host::HostList,
+    dst: This,
+    to: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    src: This,
+    from: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) -> u32 {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+        D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    };
+    let ((to_first, to_held), (from_first, from_held)) = (held_levels(dst, to), held_levels(src, from));
+    // SAFETY: live textures.
+    let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
+    let layers = |d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC| {
+        if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) }
+    };
+    let (first, end) = (to_first.max(from_first), (to_first + to_held).min(from_first + from_held));
+    let mut copied = 0;
+    for layer in 0..layers(&a).min(layers(&b)) {
+        for level in first..end {
+            let (into, out_of) = (level - to_first + layer * to_held, level - from_first + layer * from_held);
+            if let Some(why) = copy_refusal(to, into, (0, 0, 0), Some((from, out_of)), None) {
+                copy_left_out(&format!("level {level} of a whole copy between host copies of different levels: {why}"), dst, src);
+                continue;
+            }
+            let location = |texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, sub: u32| D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: borrowed for the call below; the list keeps both textures.
+                pResource: unsafe { std::mem::transmute_copy(texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+            };
+            // SAFETY: an open list; live textures; subresources and extents checked above.
+            unsafe { list.list.CopyTextureRegion(&location(to, into), 0, 0, 0, &location(from, out_of), None) };
+            copied += 1;
+        }
+    }
+    WHOLE_BY_LEVELS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    copied
+}
+
+/// Whole copies done level by level ([`copy_levels_held`]), since the start.
+#[cfg(windows)]
+pub(crate) static WHOLE_BY_LEVELS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A copy of the title's that [`copy_refusal`] turned down is left out:
 /// said for the first ones and counted ([`COPIES_REFUSED`]).
 #[cfg(windows)]
@@ -1568,9 +1644,16 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // of two placed textures may hold different levels.
             // SAFETY: live resources.
             let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
-            if (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.SampleDesc.Count)
-                != (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.SampleDesc.Count)
-            {
+            let alike = (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.SampleDesc.Count)
+                == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.SampleDesc.Count);
+            ensure_state(list, dst, COPY_DEST);
+            ensure_state(list, src, COPY_SOURCE);
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
+            if alike {
+                // SAFETY: an open list and live textures of one shape.
+                unsafe { list.list.CopyResource(to, from) };
+            } else if copy_levels_held(list, dst, to, src, from) == 0 {
                 copy_left_out(
                     &format!(
                         "a whole copy between host textures that are not alike: {}x{}x{} with {} levels into {}x{}x{} with {}",
@@ -1579,14 +1662,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                     dst,
                     src,
                 );
-                return;
             }
-            ensure_state(list, dst, COPY_DEST);
-            ensure_state(list, src, COPY_SOURCE);
-            #[cfg(feature = "diagnostics")]
-            list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
-            // SAFETY: an open list and live textures.
-            unsafe { list.list.CopyResource(to, from) };
             // As for a region copy (`crate::resource::placed_twins`).
             for (twin, twin_levels) in crate::resource::placed_twins(dst) {
                 // A whole copy only into a twin of as many levels and a format
@@ -1609,8 +1685,19 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 crate::texture::host_written(twin);
                 crate::texture::host_write_listed(list, twin);
                 ensure_state(list, twin, COPY_DEST);
-                // SAFETY: an open list; live textures laid out alike.
-                unsafe { list.list.CopyResource(other, from) };
+                // The twin's host copy may hold fewer levels than the source's
+                // (one made of the levels views showed stays so once the host
+                // wrote it): then the levels both hold, one by one.
+                // SAFETY: live textures.
+                let (c, d) = unsafe { (other.GetDesc(), from.GetDesc()) };
+                if (c.Dimension, c.Width, c.Height, c.DepthOrArraySize, c.MipLevels, c.SampleDesc.Count)
+                    == (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.SampleDesc.Count)
+                {
+                    // SAFETY: an open list; live textures of one shape.
+                    unsafe { list.list.CopyResource(other, from) };
+                } else {
+                    copy_levels_held(list, twin, other, src, from);
+                }
             }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
@@ -1818,23 +1905,40 @@ extern "system" fn copy_texture_region(
             return;
         }
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+        // SAFETY: the title's box, if any.
+        let cut = host_box.map(|b| unsafe { &*b });
+        // The subresources as the host copies number them ([`host_sub`]): a
+        // copy that holds only the levels from one on has other numbers.
+        let source = (src.kind != FOOTPRINT).then(|| crate::resource::host_resource(src.resource)).flatten();
+        let source = match source {
+            Some(texture) => {
+                let (first, held) = held_levels(src.resource, texture);
+                let Some(sub) = host_sub(src.footprint.offset as u32, first, held) else {
+                    copy_left_out("the source's host copy does not hold that level", dst.resource, src.resource);
+                    return;
+                };
+                from.footprint.offset = u64::from(sub);
+                Some((texture, sub))
+            }
+            None => None,
+        };
+        let mut to_location = dst;
+        to_location.resource = to.as_raw().cast_const().cast();
         // What the host would refuse is left out here, where it can be said
         // what it is ([`copy_refusal`]).
         if dst.kind != FOOTPRINT {
-            let source = (src.kind != FOOTPRINT)
-                .then(|| crate::resource::host_resource(src.resource))
-                .flatten()
-                .map(|texture| (texture, src.footprint.offset as u32));
-            // SAFETY: the title's box, if any.
-            let cut = host_box.map(|b| unsafe { &*b });
-            if let Some(why) = copy_refusal(to, dst.footprint.offset as u32, (x, y, z), source, cut) {
+            let (first, held) = held_levels(dst.resource, to);
+            let Some(sub) = host_sub(dst.footprint.offset as u32, first, held) else {
+                copy_left_out("the destination's host copy does not hold that level", dst.resource, src.resource);
+                return;
+            };
+            to_location.footprint.offset = u64::from(sub);
+            if let Some(why) = copy_refusal(to, sub, (x, y, z), source, cut) {
                 copy_left_out(&why, dst.resource, src.resource);
                 return;
             }
         }
         ensure_state(list, dst.resource, COPY_DEST);
-        let mut to_location = dst;
-        to_location.resource = to.as_raw().cast_const().cast();
         #[cfg(feature = "diagnostics")]
         {
             let text = || {
@@ -1890,12 +1994,27 @@ extern "system" fn copy_texture_region(
                 crate::resource::want_level(twin, 0);
             }
             let Some(other) = crate::resource::host_resource(twin) else { continue };
+            // The twin's host copy may hold only the levels from one on (one
+            // made of the levels views showed is not made whole once the
+            // host wrote it, `crate::resource::want_level`): the level is
+            // named as that copy has it, and one it does not hold, or a
+            // region the host would refuse, gets no copy. (The title's
+            // number went to it as it was: the list then did not close.)
+            let (first, held) = held_levels(twin, other);
+            if level < first {
+                continue;
+            }
+            let twin_sub = level - first + layer * held;
+            if let Some(why) = copy_refusal(other, twin_sub, (x, y, z), source, cut) {
+                copy_left_out(&format!("into a view placed over the destination: {why}"), twin, src.resource);
+                continue;
+            }
             crate::texture::host_written(twin);
             crate::texture::host_write_listed(list, twin);
             ensure_state(list, twin, COPY_DEST);
             let mut location = dst;
             location.resource = other.as_raw().cast_const().cast();
-            location.footprint.offset = u64::from(level + layer * twin_levels.max(1));
+            location.footprint.offset = u64::from(twin_sub);
             // SAFETY: as above; the twin is laid out as the destination.
             unsafe {
                 list.list.CopyTextureRegion(
@@ -4167,6 +4286,26 @@ mod tests {
         assert!(region_refusal([16, 16, 1], [16, 16, 1], [0, 0, 0], Some([8, 8, 0, 8, 8, 1])).is_none());
         // A slice past a volume's depth.
         assert!(region_refusal([32, 32, 4], [32, 32, 8], [0, 0, 0], None).is_some());
+    }
+
+    /// The title's subresource numbers in a host copy that holds only the
+    /// levels from one on: the level counted from the copy's first, the
+    /// layers as many levels apart as the copy holds; a level it does not
+    /// hold has no number. A whole copy keeps the title's numbers.
+    #[cfg(windows)]
+    #[test]
+    fn subresources_are_numbered_as_the_host_copy_holds_them() {
+        use super::host_sub;
+        // A whole copy: the title's own numbers.
+        assert_eq!(host_sub(13, 0, 10), Some(13));
+        // Ten levels of which the copy holds the last seven (from level 3), two layers.
+        assert_eq!(host_sub(3, 3, 7), Some(0));
+        assert_eq!(host_sub(9, 3, 7), Some(6));
+        assert_eq!(host_sub(10 + 3, 3, 7), Some(7));
+        assert_eq!(host_sub(10 + 9, 3, 7), Some(13));
+        // Levels the copy does not hold.
+        assert_eq!(host_sub(0, 3, 7), None);
+        assert_eq!(host_sub(10 + 2, 3, 7), None);
     }
 
     use super::*;
