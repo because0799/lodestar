@@ -122,6 +122,11 @@ pub(crate) struct Shadow {
     before_me: Mutex<Vec<std::sync::Weak<Shadow>>>,
     /// With [`grow`]: a longer window took this one's place ([`TAKEN_OVER`]).
     taken_over: std::sync::atomic::AtomicBool,
+    /// Its CPU side is the memory it is a copy of ([`by_address`] of an arena
+    /// with `own`): nothing is copied from the one to the other, no refresh
+    /// asks what was written there, and who writes that memory says what
+    /// changed in it ([`Shadow::put_own`], [`Shadow::resend`]).
+    own: bool,
 }
 
 /// From crossducking/RAZDA4A-XEN 76b58130 via vix0e0e/VIctory-LITE e66dcc25
@@ -131,6 +136,9 @@ pub(crate) struct Shadow {
 enum CardCpu {
     Shared(ID3D12Resource),
     Private { address: usize, size: u64 },
+    /// The memory the copy is of, which is not this copy's to give back
+    /// ([`by_address`] with `own`): no second copy of it in the PC's memory.
+    Borrowed,
 }
 
 pub(crate) static PRIVATE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -155,7 +163,7 @@ impl CardCpu {
     }
 
     fn shared(&self) -> Option<&ID3D12Resource> {
-        match self { Self::Shared(buffer) => Some(buffer), Self::Private { .. } => None }
+        match self { Self::Shared(buffer) => Some(buffer), Self::Private { .. } | Self::Borrowed => None }
     }
 }
 
@@ -5508,6 +5516,7 @@ impl Shadow {
             place: None,
             before_me: Mutex::default(),
             taken_over: Default::default(),
+            own: false,
         }
     }
 
@@ -6427,8 +6436,9 @@ impl Shadow {
     }
 
     fn update_ranges(&self, address: usize, len: usize) -> usize {
-        // In place: the card reads title memory itself.
-        if self.place.is_some() {
+        // In place: the card reads title memory itself. Its own source: what
+        // changed there was said when it was written ([`Shadow::put_own`]).
+        if self.place.is_some() || self.own {
             return 0;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -6470,7 +6480,7 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
-        if self.place.is_some() {
+        if self.place.is_some() || self.own {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -6502,7 +6512,7 @@ impl Shadow {
     /// with others'. Notes copied out can only be older than the copy's, so
     /// the answer can only be `false` more often.
     fn new_look(&self, from: usize, to: usize) -> Result<(usize, usize, Vec<u64>, u64), bool> {
-        if self.place.is_some() {
+        if self.place.is_some() || self.own {
             return Err(true);
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -6530,7 +6540,7 @@ impl Shadow {
     /// from [`crate::watch::ahead_snapshot_into`]. Acquires zero locks on the
     /// common (no pending shader writes) path.
     pub(crate) fn nothing_new_with(&self, ahead: &[(usize, usize)], address: usize, len: usize) -> bool {
-        if self.place.is_some() {
+        if self.place.is_some() || self.own {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -7062,6 +7072,36 @@ impl Shadow {
         self.card_changed(from, to);
     }
 
+    /// Whether its CPU side is the memory it is a copy of ([`by_address`]
+    /// with `own`).
+    pub(crate) fn own(&self) -> bool {
+        self.own
+    }
+
+    /// Of a copy that is its own source ([`Shadow::own`]): `title` is what the
+    /// bytes from offset `at` on are to be. The dwords that differ from what
+    /// is there go in, and up to the card's side before the next submission
+    /// (only those: what shaders stored on the card around them stays). The
+    /// bytes that changed.
+    ///
+    /// The owner of the memory calls it, one thread at a time (under its
+    /// lock). A send that copies a run out of the same bytes meanwhile reads
+    /// each dword as it was or as it is now; the run noted here after the
+    /// bytes are in carries them whole with the next submission.
+    pub(crate) fn put_own(&self, at: usize, title: &[u8]) -> usize {
+        debug_assert!(self.own, "put_own of a copy that has a CPU side of its own");
+        if !self.own || at + title.len() > self.len as usize {
+            return 0;
+        }
+        // SAFETY: inside the memory the copy is of, which its owner alone
+        // writes, and which is this call's (see above).
+        let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), title.len()) };
+        let runs = word_runs_and_update(self.start as usize + at, title, held);
+        let bytes = runs.iter().map(|r| r.1).sum();
+        self.card_changed_runs(runs.into_iter().map(|(a, n)| (at + a, at + a + n)));
+        bytes
+    }
+
     /// The CPU side's bytes at offsets `[from, to)` changed: they go to the
     /// card's side before the next submission.
     fn card_changed(&self, from: usize, to: usize) {
@@ -7431,6 +7471,31 @@ impl Shadow {
         shadow
     }
 
+    /// [`Shadow::unbacked`] with a card side, of memory that is its own CPU
+    /// side ([`by_address`] with `own`).
+    pub(crate) fn unbacked_own(data: *mut u8, len: u64) -> Arc<Shadow> {
+        // SAFETY: an interface pointer nothing calls.
+        let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mut shadow = Shadow::new(none(), data, 0, data as u64, len);
+        shadow.own = true;
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.changes_only.store(true, Ordering::Relaxed);
+        shadow.card = Some(Card {
+            staging: CardCpu::Borrowed,
+            before: std::sync::OnceLock::new(),
+            before_lock: Mutex::new(()),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+            size: len.next_multiple_of(PIECE as u64),
+            arena: Arena::OnCard,
+        });
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
     /// What shaders wrote goes into title memory ([`put_changed`]).
     pub(crate) fn put(at: usize, title: &[u8], merged: &[u8]) {
         put_changed(at, title, merged);
@@ -7655,6 +7720,47 @@ mod land_tests {
         *seed ^= *seed >> 7;
         *seed ^= *seed << 17;
         (*seed >> 8) as usize
+    }
+
+    /// A copy that is its own source ([`by_address`] with `own`): what its
+    /// owner puts in goes up as the dwords that differ and no others, a
+    /// refresh copies nothing and asks nothing, and what is put in again
+    /// unchanged is not sent again.
+    #[test]
+    fn a_copy_that_is_its_own_source_sends_only_the_dwords_put_in() {
+        const PAGE: usize = 64 << 10;
+        const LEN: usize = 3 * PAGE;
+        let mut memory = vec![0u8; LEN];
+        let was: Vec<u8> = (0..LEN).map(|i| (i * 7 + 3) as u8).collect();
+        memory.copy_from_slice(&was);
+        let copy = Shadow::unbacked_own(memory.as_mut_ptr(), LEN as u64);
+        assert!(copy.own() && !copy.asked_ahead());
+        // A refresh of all of it: nothing copied, nothing to send.
+        let start = memory.as_ptr() as usize;
+        assert!(copy.nothing_new(start, LEN));
+        assert_eq!(copy.update(start, LEN), 0);
+        assert!(copy.take_dirty().is_empty());
+        // The owner puts a piece in with three dwords changed, two of them
+        // side by side, and a byte in a fourth.
+        let at = PAGE + 4096;
+        let mut title = was[at..at + 4096].to_vec();
+        for word in [5usize, 6, 300] {
+            title[word * 4..word * 4 + 4].copy_from_slice(&0xdead_beef_u32.to_le_bytes());
+        }
+        title[4001] ^= 0x55;
+        assert_eq!(copy.put_own(at, &title), 16);
+        assert_eq!(&memory[at..at + 4096], &title[..], "the bytes are in the memory itself");
+        assert_eq!(&memory[..at], &was[..at]);
+        assert_eq!(&memory[at + 4096..], &was[at + 4096..]);
+        assert_eq!(copy.take_dirty(), vec![(at + 20, at + 28), (at + 1200, at + 1204), (at + 4000, at + 4004)]);
+        // The same bytes again: nothing differs, nothing goes up.
+        assert_eq!(copy.put_own(at, &title), 0);
+        assert!(copy.take_dirty().is_empty());
+        // Past the copy's end: refused, nothing written.
+        assert_eq!(copy.put_own(LEN - 8, &[1u8; 16]), 0);
+        // A whole page again as it is, when its owner asks ([`Shadow::resend`]).
+        copy.resend(PAGE, 2 * PAGE);
+        assert_eq!(copy.take_dirty(), vec![(PAGE, 2 * PAGE)]);
     }
 
     /// [`Shadow::land_card`] leaves title memory and the CPU's side as
@@ -8486,7 +8592,15 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// What shaders write there by address is not brought back, so the copy is
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
-pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+///
+/// `own`: the memory is its owner's alone to write and holds nothing but what
+/// was last taken (an arena of `crate::memory`). It is then the copy's CPU
+/// side itself: no second copy of it is made, nothing is asked of the write
+/// watch, and its owner says what it changed there ([`Shadow::put_own`],
+/// [`Shadow::resend`]). Before, an arena was held twice in the PC's memory, its
+/// own 64 MiB and a CPU side of 64 MiB that the refresh compared with it word
+/// by word to find, again, the dwords the owner had just found.
+pub(crate) fn by_address(start: u64, len: u64, own: bool) -> Option<Arc<Shadow>> {
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
@@ -8494,7 +8608,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // At most `arena_card_most` on the card's own memory, and while the card has room for it
     // ([`crate::resource::card_copy_fits`]); past that the side shaders see is in the PC's memory.
     let room = host.video_memory().is_none_or(|[budget, used, ..]| crate::resource::card_copy_fits(budget, used, len));
-    let (staging, data) = CardCpu::allocate(len)?;
+    let (staging, data) = if own { (CardCpu::Borrowed, start as *mut u8) } else { CardCpu::allocate(len)? };
     let on_card = if room && take_under(&ARENA_CARD_BYTES, len, arena_card_most()) {
         let made = host.uav_buffer(len);
         if made.is_none() {
@@ -8519,6 +8633,11 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
+    shadow.own = own;
+    if own {
+        // (Nothing asks what was written there: a submission's asking ahead leaves it out.)
+        *shadow.watched.get_mut() = NOT_WATCHED;
+    }
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
         staging,

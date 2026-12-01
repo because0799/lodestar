@@ -231,6 +231,22 @@ fn wanted_of(pages: &[u64], a_frame: usize, mut look: impl FnMut(u64) -> Option<
     wanted
 }
 
+/// Whether an arena is its copy's CPU side, so that the PC's memory holds it
+/// once (`VICTORY_ARENA_OWN=1`). Off, as before: twice, the arena and a CPU
+/// side of the same 64 MiB that the refresh compares with it word by word
+/// (about 1.8 GB of the PC's memory in the first room with ray tracing,
+/// 2026-12-01). Not with the upload checker, which reads CPU sides as buffers.
+fn arena_own() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_ARENA_OWN").is_some_and(|v| v == "1") && !crate::host::upcheck::on();
+        if on {
+            tracing::info!("title memory by address: an arena is its copy's CPU side, held once in the PC's memory (VICTORY_ARENA_OWN=1)");
+        }
+        on
+    })
+}
+
 /// What a draw or dispatch does with title memory by address.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Use {
@@ -541,7 +557,7 @@ impl Memory {
         let bytes = u64::from(MEMORY_PAGES) * 8;
         // Zeroed, and watched for writes as the title's memory is.
         let entries = crate::upload::reserve(bytes as usize)?;
-        let directory = crate::shadow::by_address(entries as u64, bytes)?;
+        let directory = crate::shadow::by_address(entries as u64, bytes, false)?;
         // Ours alone to write ([`fill`]): its writes are told, not asked for.
         crate::watch::own(entries, bytes as usize);
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
@@ -721,7 +737,7 @@ impl Memory {
         // Small title buffers in it: what the builder stores in them comes
         // back, so title memory itself.
         if self.windows < WINDOWS && crate::shadow::small_buffer_in(start, PAGE, BACK) {
-            if let Some(shadow) = crate::shadow::by_address(start, PAGE)
+            if let Some(shadow) = crate::shadow::by_address(start, PAGE, false)
                 && let Some(n) = self.number(shadow)
             {
                 self.windows += 1;
@@ -789,7 +805,9 @@ impl Memory {
         // write told: the kernel is not asked about 64 MiB for each list
         // that brings the arenas up to date.
         crate::watch::own(at, ARENA as usize);
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        // With `arena_own`, the arena is its copy's CPU side: one copy of it
+        // in the PC's memory, not two.
+        let Some(n) = crate::shadow::by_address(at as u64, ARENA, arena_own()).and_then(|s| self.number(s)) else {
             failed(1);
             crate::watch::disown(at);
             // SAFETY: the reservation just made, which nothing else knows of.
@@ -999,6 +1017,10 @@ impl Memory {
             let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
             let shadow = &self.copies[held.copy];
             let base = held.at - shadow.span().0 as usize;
+            // The arena is the copy's CPU side: the dwords that changed are
+            // noted for the card as they go in, and nothing is told to the
+            // write watch (no refresh asks it about the arena).
+            let own = shadow.own();
             let mut title = [0u8; PIECE];
             // The pieces that took something: from the first to past the last.
             let mut wrote = (usize::MAX, 0);
@@ -1006,15 +1028,20 @@ impl Memory {
                 let from = (page * PAGE) as usize + piece;
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
-                // SAFETY: a page of an arena of ours, under the mutex.
-                let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
-                let changed = merge(&title, ours, never);
+                let changed = if own && !never {
+                    shadow.put_own(base + piece, &title) / 4
+                } else {
+                    // SAFETY: a page of an arena of ours, under the mutex.
+                    let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
+                    // (The first time whole, and sent whole below.)
+                    merge(&title, ours, never)
+                };
                 if changed != 0 {
                     wrote = (wrote.0.min(piece), piece + PIECE);
                 }
                 self.stats.changed += changed as u64 * 4;
             }
-            if wrote.0 < wrote.1 {
+            if !own && wrote.0 < wrote.1 {
                 crate::watch::owner_wrote(held.at + wrote.0, wrote.1 - wrote.0);
             }
             if never {
@@ -1120,11 +1147,17 @@ impl Memory {
         while at < to {
             let n = (PIECE - at % PIECE).min(to - at);
             crate::host::copy_mapped(title.as_mut_ptr(), (page as usize * PAGE as usize + at) as *const u8, n, false);
-            // SAFETY: a page of an arena of ours, under the mutex.
-            let ours = unsafe { std::slice::from_raw_parts_mut((held.at + at) as *mut u8, n) };
-            if *ours != title[..n] {
-                ours.copy_from_slice(&title[..n]);
-                crate::watch::owner_wrote(held.at + at, n);
+            if shadow.own() {
+                // The arena is the copy's CPU side: the dwords that differ go
+                // in and are noted for the card ([`Memory::bring`]).
+                shadow.put_own(base + at, &title[..n]);
+            } else {
+                // SAFETY: a page of an arena of ours, under the mutex.
+                let ours = unsafe { std::slice::from_raw_parts_mut((held.at + at) as *mut u8, n) };
+                if *ours != title[..n] {
+                    ours.copy_from_slice(&title[..n]);
+                    crate::watch::owner_wrote(held.at + at, n);
+                }
             }
             at += n;
         }
