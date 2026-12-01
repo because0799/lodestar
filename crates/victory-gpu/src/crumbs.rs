@@ -487,6 +487,34 @@ impl List {
         unsafe { list.WriteBufferImmediate(1, &word, Some(&D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT)) };
     }
 
+    /// The recording's draws and dispatches so far, said in order (the last
+    /// `most` of them), for a failure of the list itself: a close the host
+    /// refuses names no command, and the release build keeps no other note
+    /// of what went into a list. None: off, or nothing recorded.
+    pub(crate) fn said(&self, most: usize) -> Option<String> {
+        if !self.on() {
+            return None;
+        }
+        let (first, last) = (self.first.load(Relaxed), self.last.load(Relaxed));
+        if first == 0 {
+            return Some(format!("list {}: no draw or dispatch recorded since its reset", self.number));
+        }
+        let span = last.wrapping_sub(first);
+        let from = span.saturating_sub(OPS_LEN as u32 - 1);
+        let ops: Vec<Op> = (from..=span).filter_map(|k| op_at(first.wrapping_add(k))).filter(|o| o.list == self.number).collect();
+        let names = NAMES.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+        let name = |pso: usize| match names.get(&pso) {
+            Some(name) => format!("pipeline {name}"),
+            None => format!("a pipeline never named ({pso:#x})"),
+        };
+        let mut text = format!("list {}: {} draws and dispatches recorded since its reset, the last {}:", self.number, ops.len(), ops.len().min(most));
+        for o in &ops[ops.len().saturating_sub(most)..] {
+            text.push_str("\n    ");
+            text.push_str(&o.text(&name));
+        }
+        Some(text)
+    }
+
     /// What the recording was (when it is closed).
     pub(crate) fn recorded(&self) -> Recorded {
         if !self.on() {

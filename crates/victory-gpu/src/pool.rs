@@ -64,8 +64,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             pool.reclaim(tick, texture_limit, true);
         }
     }
-    if let Ok(mut pool) = STAGING.try_lock() {
-        pool.reclaim(tick, staging_limit, true);
+    for staging in [&STAGING, &STAGING_ONCE] {
+        if let Ok(mut pool) = staging.try_lock() {
+            pool.reclaim(tick, staging_limit, true);
+        }
     }
     for buffers in [&UPLOADS, &SHARED] {
         if let Ok(mut pool) = buffers.try_lock() {
@@ -603,6 +605,27 @@ fn pool_for(alignment: u64, apart: bool) -> (&'static Mutex<Pool<ID3D12Heap>>, b
     (if small { &SMALL } else { &TEXTURES }, small)
 }
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_budget(STAGING_KEPT, &STAGING_SPARES));
+/// The staging buffers made for one upload and never looked at again (the
+/// pass over textures picked by index makes them, `crate::texture`'s `once`),
+/// apart from those a texture keeps ([`staging_apart`]).
+static STAGING_ONCE: Mutex<Pool<Upload>> = Mutex::new(Pool::with_budget(STAGING_KEPT, &STAGING_SPARES));
+
+/// Whether the staging buffers made for one upload are cut from blocks of
+/// their own (`VICTORY_STAGING_APART=0`: all from the same blocks, as
+/// before).
+///
+/// A block goes when nothing is left in it. A world's loading makes tens of
+/// thousands of staging buffers for one upload each (16 blocks, 1 GB, in the
+/// cutscene before the first room), and beside them the few a texture keeps
+/// for as long as lists sample it. Cut from the same blocks, the kept ones
+/// lay scattered over all of them when the burst was over: 15 blocks, 960 MB
+/// of the PC's memory, for 50 MB held, 14 of them under a quarter full, for
+/// the rest of the run (2026-12-01, first room). Apart, the burst's blocks
+/// empty and go, and the kept ones fill one or two.
+fn staging_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGING_APART").is_none_or(|v| v != "0"))
+}
 static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
 static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
 
@@ -721,12 +744,45 @@ pub(crate) fn texture_widest_free() -> u64 {
     widest(&lock(&TEXTURES)).max(widest(&lock(&SMALL)))
 }
 
+/// For the frame-rate line: every pool's blocks now, what they hold and
+/// what lies free in them, in MiB, and how many hold less than a quarter.
+///
+/// The memory line of diagnostics builds named the blocks of textures and
+/// of their staging buffers alone. On 2026-12-01 the process held 124
+/// blocks of 64 MiB in the PC's memory (7.9 GB of its 36.8 GB private:
+/// 86 write-combined, 38 cached), and nothing said what was in the blocks
+/// of upload and shared buffers, nor how empty they were: a block goes only
+/// when nothing at all is left in it.
+pub(crate) fn census_line() -> String {
+    let one = |name: &str, c: Census| {
+        format!(
+            "{name} {} blocks {} MB ({} MB held, {} MB free in {} ranges, {} empty, {} under a quarter full)",
+            c.blocks,
+            c.blocks * (BLOCK >> 20),
+            (c.blocks * BLOCK).saturating_sub(c.free) >> 20,
+            c.free >> 20,
+            c.ranges,
+            c.empty,
+            c.full[0]
+        )
+    };
+    [
+        one("textures", lock(&TEXTURES).census()),
+        one("small textures", lock(&SMALL).census()),
+        one("staging of textures kept (the PC's memory)", lock(&STAGING).census()),
+        one("staging of textures for one upload (the PC's memory)", lock(&STAGING_ONCE).census()),
+        one("upload buffers (the PC's memory, write-combined)", lock(&UPLOADS).census()),
+        one("shared buffers (the PC's memory)", lock(&SHARED).census()),
+    ]
+    .join("; ")
+}
+
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn memory() -> [u64; 2] {
     [
         (lock(&TEXTURES).blocks() + lock(&SMALL).blocks()) as u64 * (BLOCK >> 20),
-        lock(&STAGING).blocks() as u64 * (BLOCK >> 20),
+        (lock(&STAGING).blocks() + lock(&STAGING_ONCE).blocks()) as u64 * (BLOCK >> 20),
     ]
 }
 
@@ -833,24 +889,28 @@ pub(crate) fn texture_fullness() -> [u64; 4] {
     lock(&TEXTURES).fullness()
 }
 
-/// Part of a block of mapped upload memory, back in the pool when dropped.
-pub(crate) struct StagingPiece(Piece);
+/// Part of a block of mapped upload memory, back in its pool when dropped
+/// (whether that is the pool of buffers for one upload, [`STAGING_ONCE`]).
+pub(crate) struct StagingPiece(Piece, bool);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        lock(if self.1 { &STAGING_ONCE } else { &STAGING }).give(self.0, now());
     }
 }
 
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
-/// that buffer, and its mapping. `None`: not pooled.
-pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
+/// that buffer, and its mapping; `once` for a buffer that goes with its one
+/// upload ([`staging_apart`]). `None`: not pooled.
+pub(crate) fn staging(host: &crate::host::Host, bytes: u64, once: bool) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
     if !staging_on() {
         return None;
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = take_from_with_growth(&STAGING, bytes, 512, || Ripe::ALL, || {
+    // For one upload (`once`, as `crate::texture` marks them): from blocks of their own.
+    let once = once && staging_apart();
+    let (piece, memory, again) = take_from_with_growth(if once { &STAGING_ONCE } else { &STAGING }, bytes, 512, || Ripe::ALL, || {
         // Only gate speculative bindless prefetch on staging-pool growth
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
@@ -864,7 +924,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         });
         BlockGrowth::Attempted(made)
     })?;
-    let owned = StagingPiece(piece);
+    let owned = StagingPiece(piece, once);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
     if again {
@@ -2036,12 +2096,12 @@ mod tests {
         let stop = std::sync::atomic::AtomicBool::new(false);
         let mut ms = Vec::new();
         let mut keep = Vec::new();
-        keep.extend(staging(host, 64 << 10));
+        keep.extend(staging(host, 64 << 10, false));
         std::thread::scope(|s| {
             s.spawn(|| {
                 let mut held = std::collections::VecDeque::new();
                 while !stop.load(Ordering::Relaxed) {
-                    held.extend(staging(host, 8 << 20));
+                    held.extend(staging(host, 8 << 20, false));
                     if held.len() > 64 {
                         held.pop_front();
                     }
@@ -2050,7 +2110,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
             for _ in 0..1000 {
                 let began = std::time::Instant::now();
-                keep.extend(staging(host, 64 << 10));
+                keep.extend(staging(host, 64 << 10, false));
                 ms.push(began.elapsed().as_secs_f64() * 1e3);
             }
             stop.store(true, Ordering::Relaxed);
@@ -2131,7 +2191,7 @@ mod tests {
             for t in 0..8u8 {
                 s.spawn(move || {
                     // 8 of 8 MiB a thread: 64 MiB each, so new blocks are made.
-                    let pieces: Vec<_> = (0..8).filter_map(|_| staging(host, BYTES as u64)).collect();
+                    let pieces: Vec<_> = (0..8).filter_map(|_| staging(host, BYTES as u64, false)).collect();
                     assert_eq!(pieces.len(), 8);
                     for (_, _, _, data) in &pieces {
                         // SAFETY: the piece's mapping, ours alone.
@@ -2175,12 +2235,12 @@ mod tests {
         assert_eq!(resting(), before + 1);
         // SAFETY: the piece's mapping, 4096 bytes of it ours.
         unsafe {
-            let (piece, _, at, data) = staging(host, 4096).unwrap();
+            let (piece, _, at, data) = staging(host, 4096, false).unwrap();
             assert!(at.is_multiple_of(512));
             std::ptr::write_bytes(data, 0xAB, 4096);
             drop(piece);
             lock(&STAGING).rested(u64::MAX);
-            let (_piece, _, _, data) = staging(host, 4096).unwrap();
+            let (_piece, _, _, data) = staging(host, 4096, false).unwrap();
             assert!((0..4096).all(|i| *data.add(i) == 0));
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());

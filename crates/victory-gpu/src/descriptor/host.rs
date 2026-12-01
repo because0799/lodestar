@@ -218,6 +218,10 @@ pub(crate) struct HostHeap {
     /// How many dynamic slots are free (mirrored from `next` under its lock
     /// so lock-free readers and tests can observe it without locking).
     free: std::sync::atomic::AtomicU32,
+    /// Null views in a heap the card does not see, copied over the dynamic
+    /// slots a list gives back ([`HostHeap::null_given_back`]); none: a
+    /// sampler heap, or it could not be made.
+    nulls: Option<NullStrip>,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
@@ -3007,6 +3011,165 @@ fn dynamic_slots(count: u32, null: u32, requested: Option<u32>) -> u32 {
     extra
 }
 
+/// Null views in a heap of their own, to copy over slots
+/// ([`HostHeap::null_given_back`]).
+struct NullStrip {
+    _heap: ID3D12DescriptorHeap,
+    start: D3D12_CPU_DESCRIPTOR_HANDLE,
+}
+
+// SAFETY: a descriptor heap (free-threaded) that is only read after it is made.
+unsafe impl Send for NullStrip {}
+// SAFETY: as above.
+unsafe impl Sync for NullStrip {}
+
+impl NullStrip {
+    /// Views in the strip: the most one copy takes.
+    const LEN: u32 = 1024;
+
+    fn new(device: &ID3D12Device) -> Option<NullStrip> {
+        // SAFETY: plain heap creation and copies inside the new heap.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: Self::LEN,
+                    ..Default::default()
+                })
+                .ok()?;
+            let start = heap.GetCPUDescriptorHandleForHeapStart();
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            null_view(start);
+            let mut filled = 1;
+            while filled < Self::LEN {
+                let n = filled.min(Self::LEN - filled);
+                let to = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + (filled * step) as usize };
+                device.CopyDescriptorsSimple(n, to, start, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                filled += n;
+            }
+            Some(NullStrip { _heap: heap, start })
+        }
+    }
+}
+
+/// Whether dynamic slots a list gives back are made null
+/// ([`HostHeap::null_given_back`]; `VICTORY_NULL_RELEASED=0`: left as they are).
+fn null_released() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NULL_RELEASED").is_none_or(|v| v != "0"))
+}
+
+/// A TRIAL, never for play (`VICTORY_TRIAL_DANGLE=1`): dynamic slots given
+/// back are left showing a constant buffer view of memory that was just
+/// given back, in place of a null view. It makes the worst a slot given
+/// back could show (a stale view of a list's scratch after the scratch was
+/// released) the rule: if the title's shaders read slots given back, the
+/// device is lost within seconds; if a run lives, they do not, or such a
+/// read does no harm on this card.
+fn trial_dangle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_TRIAL_DANGLE").is_some_and(|v| v == "1");
+        if on {
+            tracing::warn!(
+                "TRIAL (VICTORY_TRIAL_DANGLE=1): dynamic view slots given back show constant views of memory that was given back"
+            );
+        }
+        on
+    })
+}
+
+/// For [`trial_dangle`]: a strip of constant buffer views of an upload
+/// buffer of 4 MiB that was released when they were made, made anew every
+/// two seconds (memory given back seconds before, as in play).
+fn dangling(device: &ID3D12Device) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    // (Every strip is kept: a thread may still be copying from an older one.)
+    static STRIPS: Mutex<Vec<(NullStrip, std::time::Instant)>> = Mutex::new(Vec::new());
+    let mut strips = STRIPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((made, when)) = strips.last()
+        && when.elapsed() < std::time::Duration::from_secs(2)
+    {
+        return Some(made.start);
+    }
+    // SAFETY: plain creation of a heap and a buffer; the views are made while the buffer
+    // lives, and the buffer is released after them on purpose (the trial).
+    let made = unsafe {
+        let heap: ID3D12DescriptorHeap = device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: NullStrip::LEN,
+                ..Default::default()
+            })
+            .ok()?;
+        let start = heap.GetCPUDescriptorHandleForHeapStart();
+        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        let mut buffer: Option<ID3D12Resource> = None;
+        device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 4 << 20,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut buffer,
+            )
+            .ok()?;
+        let buffer = buffer?;
+        let view = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: buffer.GetGPUVirtualAddress() + (2 << 20), SizeInBytes: 256 };
+        device.CreateConstantBufferView(Some(&view), start);
+        let mut filled = 1;
+        while filled < NullStrip::LEN {
+            let n = filled.min(NullStrip::LEN - filled);
+            let to = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + (filled * step) as usize };
+            device.CopyDescriptorsSimple(n, to, start, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            filled += n;
+        }
+        drop(buffer);
+        NullStrip { _heap: heap, start }
+    };
+    let start = made.start;
+    strips.push((made, std::time::Instant::now()));
+    Some(start)
+}
+
+/// Dynamic slots made null as they were given back, since the last frame line.
+static NULL_RELEASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Writes of the title to slots of its heap past the ones the host heap has
+/// room for (the title's count is larger than what fits beside the dynamic
+/// slots on a host capped at 1,000,000 views), since the last frame line,
+/// and the highest such slot since the start. Such a slot shows nothing, and
+/// a shader that picks it by a computed index reads a dynamic slot.
+pub(crate) static PAST_FITTED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A title slot at or past the heap's fitted count was written.
+pub(crate) fn past_fitted(index: u32) {
+    PAST_FITTED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PAST_FITTED[1].fetch_max(u64::from(index), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// For the frame-rate line: [`NULL_RELEASED`] and [`PAST_FITTED`].
+pub(crate) fn released_line() -> Option<String> {
+    let nulled = NULL_RELEASED.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let past = PAST_FITTED[0].swap(0, std::sync::atomic::Ordering::Relaxed);
+    let highest = PAST_FITTED[1].load(std::sync::atomic::Ordering::Relaxed);
+    if nulled == 0 && past == 0 && highest == 0 {
+        return None;
+    }
+    Some(format!(
+        "dynamic view slots made null as their lists gave them back since the last line (VICTORY_NULL_RELEASED=0: left          showing what they showed): {nulled}; writes of the title to slots past the ones the host heap has room for: {past},          the highest such slot since the start {highest} (0: none)"
+    ))
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         Self::new_with(sampler, count, None, dynamic_slots_override())
@@ -3147,6 +3310,7 @@ impl HostHeap {
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new(DynamicSlots::new(extra)),
             free: std::sync::atomic::AtomicU32::new(extra),
+            nulls: if sampler || extra == 0 { None } else { NullStrip::new(&host.device) },
             strides,
             addressed: Slots::new(if sampler { 0 } else { count as usize }),
             buffers: Slots::new(count as usize),
@@ -4855,6 +5019,7 @@ impl HostHeap {
             let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
             if retire_resources {
                 self.take_kept(&slots, at, n, &mut retired);
+                self.null_given_back(&slots, at, n);
             }
             slots.release(at, n);
             self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
@@ -4879,6 +5044,71 @@ impl HostHeap {
         }
     }
 
+    /// The taken dynamic slots `at..at + n`, about to be given back with what
+    /// they kept retired, are made null (with their raw twins and their
+    /// stride words), under the allocator's lock: before another list can
+    /// take them.
+    ///
+    /// A slot given back kept its descriptor until the next list to take it
+    /// wrote it, which is a lap of the next-fit cursor later (393,216 slots
+    /// on a heap capped at 1,000,000 views: a second or more). Meanwhile the
+    /// resource it viewed is held by nothing of the slot's: retired with the
+    /// slot, it goes after the bury lag if nothing else holds it, and what
+    /// the sweeps let go seconds later (a window of title memory, a host copy
+    /// of a texture the title released, a list's buffer) is then named by a
+    /// descriptor the card can still reach. Shaders pick views by an index
+    /// they compute, clamped only to the heap's last slot
+    /// ([`probe_view_limit`]): the title's own slots past the ones that fit
+    /// (606,783 of 1,245,184 here) ARE these slots, and a stale record reaches
+    /// any of them. Both device losses of 2026-12-01 stood in the culling of
+    /// pre-skinned meshlets, which reads its mesh buffers that way, in the
+    /// first frames after a scene cut, 0.2 and 1.4 s after a sweep had let
+    /// windows and 133 and 675 host copies of textures go; a view index past
+    /// the heap hung this card before ([`probe_view_limit`]). Null, the slot
+    /// reads zeros, as one never written does.
+    /// `VICTORY_NULL_RELEASED=0`: left as they are, as before.
+    /// How many were made null.
+    fn null_given_back(&self, slots: &DynamicSlots, at: u32, n: u32) -> u32 {
+        let (Some(strip), true) = (&self.nulls, null_released()) else {
+            return 0;
+        };
+        let Some(host) = host() else { return 0 };
+        // (The trial: what a slot given back could show at worst.)
+        let from = if trial_dangle() { dangling(&host.device).unwrap_or(strip.start) } else { strip.start };
+        let end = at.saturating_add(n).min(self.dynamic);
+        let mut nulled = 0;
+        let mut first = at;
+        while first < end {
+            if slots.is_taken(first) != Some(true) {
+                first += 1;
+                continue;
+            }
+            let mut last = first + 1;
+            while last < end && slots.is_taken(last) == Some(true) {
+                last += 1;
+            }
+            let (index, run) = (self.count + first, last - first);
+            let mut done = 0;
+            while done < run {
+                let k = NullStrip::LEN.min(run - done);
+                // (Not `cpu`: nothing new is shown, so nothing is waited for.)
+                let to = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + (index + done) as usize * self.step as usize };
+                // SAFETY: slots of our heap that the giving list held alone and that no
+                // list can take before the allocator's lock is let go; the strip's own slots.
+                unsafe { host.device.CopyDescriptorsSimple(k, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+                done += k;
+            }
+            for slot in index..index + run {
+                self.write_stride(slot, 0);
+                self.clear_twin(slot);
+            }
+            nulled += run;
+            first = last;
+        }
+        NULL_RELEASED.fetch_add(u64::from(nulled), std::sync::atomic::Ordering::Relaxed);
+        nulled
+    }
+
     /// Gives back a batch of `(first, n)` dynamic slot ranges belonging to
     /// `id` under a single lock acquisition, retiring what they keep as
     /// [`HostHeap::release`] does.
@@ -4895,6 +5125,7 @@ impl HostHeap {
                 let ranges: Vec<(u32, u32)> = ranges.collect();
                 for &(at, n) in &ranges {
                     self.take_kept(&slots, at, n, &mut retired);
+                    self.null_given_back(&slots, at, n);
                 }
                 slots.release_batch(ranges);
             } else {
@@ -5426,6 +5657,7 @@ impl HostHeap {
         batch: Option<&mut QueueBatch>,
     ) -> Option<View> {
         if index >= self.count {
+            past_fitted(index);
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
             static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -9590,6 +9822,39 @@ void main() {
             assert_eq!(in_queue, want_queued, "slot {slot} queue presence mismatch");
             assert_eq!(marked, want_queued, "slot {slot} mark presence mismatch");
         }
+    }
+
+    /// Dynamic slots a list gives back are made null first, each once: those
+    /// taken, in runs, however the range is cut, and none that is free.
+    #[test]
+    fn dynamic_slots_given_back_are_made_null() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        if heap.nulls.is_none() {
+            return;
+        }
+        // More than one strip's worth in a run, then a gap, then a short run.
+        let long = heap.dynamic(NullStrip::LEN + 300).unwrap();
+        let gap = heap.dynamic(10).unwrap();
+        let short = heap.dynamic(7).unwrap();
+        heap.release(heap.id(), gap, 10, false);
+        let all = NullStrip::LEN + 300 + 10 + 7;
+        {
+            let slots = heap.next.lock().unwrap_or_else(|e| e.into_inner());
+            // (Relative to the first dynamic slot, as `release` passes them.)
+            let at = long - heap.count;
+            assert_eq!(heap.null_given_back(&slots, at, all), NullStrip::LEN + 300 + 7, "the taken ones, not the gap");
+            assert_eq!(heap.null_given_back(&slots, gap - heap.count, 10), 0, "free slots are left alone");
+            // Past the heap's dynamic slots: nothing.
+            assert_eq!(heap.null_given_back(&slots, heap.dynamic, 5), 0);
+        }
+        heap.release(heap.id(), long, NullStrip::LEN + 300, true);
+        heap.release(heap.id(), short, 7, true);
+        assert_eq!(heap.free_dynamic(), heap.dynamic);
+        // Given back already: nothing is taken there, nothing is written.
+        let slots = heap.next.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(heap.null_given_back(&slots, long - heap.count, all), 0);
     }
 
     #[test]

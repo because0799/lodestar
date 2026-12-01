@@ -1410,6 +1410,12 @@ struct Hosted {
     slot_returned: std::sync::atomic::AtomicU64,
     /// Whether lazy depth-UAV twin creation was already attempted.
     twin_tried: std::sync::atomic::AtomicBool,
+    /// When [`let_go_idle`] last found its idle host copy held by something
+    /// else (a descriptor slot, a list), in tenths of a second since the
+    /// start, never 0 then; 0: not found so since it was last looked at
+    /// free. The looks over the card's line take those found held longest
+    /// ago first, a part at a look ([`HELD_PART`]).
+    held: std::sync::atomic::AtomicU32,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -2418,7 +2424,7 @@ pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
     if *FLAT.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_TARGETS_MB").is_some()) {
         return targets_kept(most, targets, now.saturating_sub(since), settle);
     }
-    targets_kept_from_peak(most, targets, peak)
+    targets_kept_from_peak(most, targets, peak, now.saturating_sub(since), settle)
 }
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
@@ -2473,10 +2479,24 @@ fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
 /// uploaded (black faces, the phone's screen empty) until the reserve was
 /// cut by hand. Sized by the peak, the same run keeps 195 MB, and the
 /// targets of a 1440p world (peak 2.9 GB) still get what they had.
+///
+/// As [`targets_kept`], nothing is kept once a real set of targets (a
+/// quarter of `most` or more) has not grown for `settle` ms (`still_ms`;
+/// `settle` 0: always kept). Without that the rule kept room for the run
+/// wherever half as much again as the peak passed `most`: at 1080p shown at
+/// 1440p on an RTX 5080 the targets level off at 2,129 MB, so 943 MB stayed
+/// kept for targets that never came, the texture queue weighed 13,207 MB
+/// against a line of 13,047 ("no room, new textures wait") from the first
+/// room on with ray tracing, and that state alone made the sweeps behind
+/// flights come every 1.5 s (`Host::sweep_every_ms`): a frame of 110 to
+/// 140 ms in two of every three seconds (2026-12-01, log_fr2_next_rt).
 #[cfg(any(windows, test))]
-fn targets_kept_from_peak(most: u64, targets: u64, peak: u64) -> u64 {
+fn targets_kept_from_peak(most: u64, targets: u64, peak: u64, still_ms: u64, settle: u64) -> u64 {
     /// Room for targets to grow into while they are still being made.
     const LEAST: u64 = 256 << 20;
+    if settle > 0 && targets >= most / 4 && still_ms >= settle {
+        return 0;
+    }
     peak.saturating_add(peak / 2).max(LEAST).min(most).saturating_sub(targets)
 }
 
@@ -3054,19 +3074,42 @@ pub(crate) fn let_go_idle() {
         }
         FROM.store(if looked == PART { next } else { 0 }, Relaxed);
     }
-    // With a limit, the longest idle first.
+    // With a limit, the longest idle first: those no look has found held
+    // yet. Those an earlier look found held (a slot shows them: they stay
+    // until the title writes the slot) come after them, the ones looked at
+    // longest ago first and a part of them a look ([`held_part`]): every look
+    // sorted and locked all of them again and found the same.
+    let now_tenths = ((crate::host::coarse_ms() / 100) as u32).max(1);
+    let look_part = if flush != 0 { usize::MAX } else { held_part() };
     let mut by_age: Vec<(u64, usize)> = Vec::new();
+    // How many of `by_age` no look has found held, and how many found held
+    // there were in all.
+    let (mut fresh, mut held_all) = (0usize, 0usize);
     if most != u64::MAX {
+        let mut held: Vec<(u32, usize)> = Vec::new();
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                by_age.push((used & 0xffff_ffff, at));
+                match r.host.held.load(Relaxed) {
+                    0 => by_age.push((used & 0xffff_ffff, at)),
+                    seen => held.push((seen, at)),
+                }
             }
         }
         by_age.sort_unstable();
+        fresh = by_age.len();
+        held_all = held.len();
+        if held.len() > look_part {
+            held.select_nth_unstable(look_part);
+            held.truncate(look_part);
+        }
+        held.sort_unstable();
+        by_age.extend(held.into_iter().map(|(seen, at)| (u64::from(seen), at)));
     }
+    // Of those found held and looked at again: how many, and how many went.
+    let (mut held_looked, mut held_went) = (0usize, 0usize);
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
@@ -3100,20 +3143,19 @@ pub(crate) fn let_go_idle() {
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
-        if unmapped_only {
-            // All of the placed texture's range, not just its first page:
-            // a smaller-but-mapped part would be lost with the copy. With
-            // neither end committed this is two queries and no walk
-            // (`texture::mapped_bytes`); a mapped first page answers at
-            // once. Portions mapped between the ends make it skip.
-            let unmapped = r.host.placed.load(Relaxed)
-                && footprint(&r.desc).is_some_and(|f| {
-                    f.size > 0 && crate::texture::mapped_bytes(r.data().cast_const(), f.size as usize) == 0
-                });
-            if !unmapped {
-                // Mapped, hot: the card's rule still decides when it may go.
-                continue;
-            }
+        // Found held at an earlier look. Over the card's line those are the
+        // part chosen above; under it (a part of the table a look) one found
+        // held is not asked again for a while: with free RAM under
+        // `crate::residency`'s line every copy idle 5 s passed the test above
+        // and was locked and asked each time round (12 ms a look where the
+        // older rule's ten minutes took 0.9).
+        let seen = r.host.held.load(Relaxed);
+        let of_held = most != u64::MAX && looked > fresh;
+        if flush == 0 && most == u64::MAX && seen != 0 && now_tenths.wrapping_sub(seen) < HELD_AGAIN_TENTHS {
+            continue;
+        }
+        if of_held {
+            held_looked += 1;
         }
         let gone = {
             let mut made = if host_idle.is_some() {
@@ -3122,13 +3164,48 @@ pub(crate) fn let_go_idle() {
             } else {
                 r.host.made.lock().unwrap_or_else(|e| e.into_inner())
             };
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
-                    && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
-            });
+            // Idle by its time, and whether nothing else holds it.
+            let (idle, held) = match made.as_ref() {
+                Some((host, _)) if crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES) => {
+                    let free =
+                        std::sync::Arc::strong_count(host) == 1 && crate::host::references(&host.texture) == 1;
+                    (free, !free)
+                }
+                _ => (false, false),
+            };
+            if held {
+                r.host.held.store(now_tenths, Relaxed);
+            }
+            // Only now, of a copy that could go: whether its title memory is
+            // mapped (a system question each; asked before the lock it was
+            // asked of every idle copy, held or not).
+            if idle && unmapped_only {
+                // All of the placed texture's range, not just its first page:
+                // a smaller-but-mapped part would be lost with the copy. With
+                // neither end committed this is two queries and no walk
+                // (`texture::mapped_bytes`); a mapped first page answers at
+                // once. Portions mapped between the ends make it skip.
+                let unmapped = r.host.placed.load(Relaxed)
+                    && footprint(&r.desc).is_some_and(|f| {
+                        f.size > 0 && crate::texture::mapped_bytes(r.data().cast_const(), f.size as usize) == 0
+                    });
+                if !unmapped {
+                    // Mapped, hot: the card's rule still decides when it may go.
+                    continue;
+                }
+            }
             if idle {
-                let pressure_gone = if host_idle.is_some() {
+                // Only where the PC's memory alone asks for it (`unmapped_only`).
+                // Asked wherever that rule had a time (`host_idle`), the card's
+                // rule let go of nothing whose title memory is mapped either,
+                // over its line or not: on a PC with less headroom than that
+                // rule's line (a quarter of its RAM, 16 GiB at most; nearly
+                // every PC with this title running) the looks over the card's
+                // line freed next to nothing, the card stayed full and the
+                // texture queue said "no room" for the run. Upstream's
+                // 3246d252 meant the card's rule to stay in force there and
+                // missed this place.
+                let pressure_gone = if unmapped_only {
                     let Backing::Address(address) = r.backing else { continue };
                     if !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
                         continue;
@@ -3166,6 +3243,10 @@ pub(crate) fn let_go_idle() {
         };
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
+            r.host.held.store(0, Relaxed);
+            if of_held {
+                held_went += 1;
+            }
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
@@ -3240,6 +3321,13 @@ pub(crate) fn let_go_idle() {
         SWEEP_LIMITED[1].fetch_add(most, Relaxed);
         SWEEP_LIMITED[2].fetch_add(bytes, Relaxed);
         SWEEP_LIMITED[3].fetch_add(by_age.len() as u64, Relaxed);
+        if flush == 0 {
+            HELD_PART.store(held_part_next(look_part, held_all, held_looked, held_went), Relaxed);
+        }
+        HELD_LOOKS[0].fetch_add(1, Relaxed);
+        HELD_LOOKS[1].fetch_add(held_all as u64, Relaxed);
+        HELD_LOOKS[2].fetch_add(held_looked as u64, Relaxed);
+        HELD_LOOKS[3].fetch_add(held_went as u64, Relaxed);
     }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -3522,6 +3610,11 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let Some(cutoff) = cutoff else {
         return (0, 0);
     };
+    // After a pass that let nothing go: not at once again ([`slot_wait_after`]).
+    if !forced && slot_backoff() && now_ms < SLOT_NEXT[0].load(Relaxed) {
+        return (0, 0);
+    }
+    let began = std::time::Instant::now();
     // Held to the end: a texture leaves the table before it is freed, under
     // this lock (`Drop for Resource`).
     let all = textures();
@@ -3552,6 +3645,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     }
     drop(all);
     if copies.is_empty() {
+        slot_pass_done(began, now_ms, 0, over_budget, forced);
         return (0, 0);
     }
     let (slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
@@ -3624,7 +3718,121 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     if n > 0 {
         crate::host::trail(|| format!("sweep: {n} host copies let go with their slots under pressure ({} KiB)", bytes >> 10));
     }
+    slot_pass_done(began, now_ms, n, over_budget, forced);
     (n, bytes)
+}
+
+/// Since the last frame line: passes of [`slot_evict`] that walked the
+/// textures, their microseconds, and the longest one's.
+#[cfg(windows)]
+pub(crate) static SLOT_PASS_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// No pass of [`slot_evict`] walks before this time (`crate::host::now_ms`),
+/// and the wait the last empty pass set, in ms ([`slot_wait_after`]).
+#[cfg(windows)]
+static SLOT_NEXT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether a pass of [`slot_evict`] that lets nothing go puts the next one
+/// off (`VICTORY_SLOT_EVICT_BACKOFF=0`: a pass at every sweep, as before).
+#[cfg(windows)]
+fn slot_backoff() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_EVICT_BACKOFF").is_none_or(|v| v != "0"))
+}
+
+/// How long [`slot_evict`] waits after a pass that let `went` copies go, in
+/// ms, having waited `waited` after the pass before: not at all after one
+/// that let something go; after an empty one 3 s, then twice as long each
+/// time, 24 s at most (6 s with the card over its budget, where it is the
+/// only thing that makes room).
+///
+/// A pass locks every idle copy, lists them by their host textures and asks
+/// the descriptor heaps which slots show them. In the first room with ray
+/// tracing every sweep made one, each 1.5 s, and none let anything go: of
+/// 57,976 idle-looking copies 26,243 were shown by slots that shaders pick by
+/// index, the rest by tables drawn lately (2026-12-01, log_tr9_base).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn slot_wait_after(went: u64, waited: u64, over_budget: bool) -> u64 {
+    if went > 0 {
+        return 0;
+    }
+    (waited * 2).clamp(3_000, if over_budget { 6_000 } else { 24_000 })
+}
+
+/// The end of a pass of [`slot_evict`] that began at `began` (`now_ms`
+/// then): its time for the log, and when the next may walk.
+#[cfg(windows)]
+fn slot_pass_done(began: std::time::Instant, now_ms: u64, went: u64, over_budget: bool, forced: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let us = began.elapsed().as_micros() as u64;
+    SLOT_PASS_US[0].fetch_add(1, Relaxed);
+    SLOT_PASS_US[1].fetch_add(us, Relaxed);
+    SLOT_PASS_US[2].fetch_max(us, Relaxed);
+    if forced || !slot_backoff() {
+        return;
+    }
+    let wait = slot_wait_after(went, SLOT_NEXT[1].load(Relaxed), over_budget);
+    SLOT_NEXT[1].store(wait, Relaxed);
+    SLOT_NEXT[0].store(if wait == 0 { 0 } else { now_ms + wait }, Relaxed);
+}
+
+/// The fewest idle copies found held that a look of [`let_go_idle`] over the
+/// card's line asks again ([`held_part`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+const HELD_LEAST: usize = 4096;
+
+/// Under the card's line, a copy [`let_go_idle`] found held is not asked
+/// again for this long, in tenths of a second.
+#[cfg(windows)]
+const HELD_AGAIN_TENTHS: u32 = 200;
+
+/// How many of the idle copies an earlier look found held the next look
+/// over the card's line asks again ([`held_part_next`]).
+#[cfg(windows)]
+static HELD_PART: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Since the last frame line, of the looks of [`let_go_idle`] over the
+/// card's line: how many, the idle copies an earlier look had found held,
+/// those of them asked again, and those of them that went.
+#[cfg(windows)]
+pub(crate) static HELD_LOOKS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`HELD_PART`] now (`VICTORY_TEXTURE_LOOK_PART=0`: all of them at every
+/// look, as before).
+#[cfg(windows)]
+fn held_part() -> usize {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_LOOK_PART").is_none_or(|v| v != "0")) {
+        return usize::MAX;
+    }
+    HELD_PART.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How many of the idle copies found held the next look over the card's
+/// line asks again, after one that had `all` of them, asked `looked` (its
+/// part was `part`) and let `went` of those go: twice as many where an
+/// eighth or more of those asked went (the title is giving slots up: a scene
+/// change), half as many where fewer than one in 64 did, [`HELD_LEAST`] at
+/// least; all of them at first.
+///
+/// A copy a slot shows stays held until the title writes the slot. Standing
+/// in the first room with ray tracing there were 58,000 such copies, and
+/// every look, each 1.5 s on the submitting thread, sorted them, locked each
+/// and asked its host texture who holds it: 22 ms a look, 56 at most, to let
+/// go of next to nothing (2026-12-01, log_fr2_next_rt; the older rule under
+/// the line took 3.5).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn held_part_next(part: usize, all: usize, looked: usize, went: usize) -> usize {
+    let part = part.min(all.max(HELD_LEAST));
+    if looked == 0 {
+        part
+    } else if went * 8 >= looked {
+        part.saturating_mul(2)
+    } else if went * 64 < looked {
+        (part / 2).max(HELD_LEAST)
+    } else {
+        part
+    }
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
@@ -4394,6 +4602,7 @@ fn hand_out_resource(
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
+            held: std::sync::atomic::AtomicU32::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -5325,6 +5534,48 @@ mod tests {
         // Under the low line: off, and it stays off until the high one again.
         assert_eq!(slot_plan(true, budget, 750, high, low, cap), (false, 0));
         assert_eq!(slot_plan(false, budget, 840, high, low, cap), (false, 0));
+    }
+
+    /// A pass of slot eviction that lets nothing go puts the next one off,
+    /// longer each time; one that lets something go does not.
+    #[test]
+    fn slot_eviction_waits_after_empty_passes() {
+        // The first empty pass: 3 s; then twice as long, 24 s at most.
+        assert_eq!(slot_wait_after(0, 0, false), 3_000);
+        assert_eq!(slot_wait_after(0, 3_000, false), 6_000);
+        assert_eq!(slot_wait_after(0, 12_000, false), 24_000);
+        assert_eq!(slot_wait_after(0, 24_000, false), 24_000);
+        // Over the budget it is what makes room: 6 s at most.
+        assert_eq!(slot_wait_after(0, 0, true), 3_000);
+        assert_eq!(slot_wait_after(0, 24_000, true), 6_000);
+        // A pass that let copies go: the next at the next sweep.
+        assert_eq!(slot_wait_after(3, 24_000, false), 0);
+        assert_eq!(slot_wait_after(1, 0, true), 0);
+    }
+
+    /// Of the idle copies found held, a look over the card's line asks all
+    /// again at first, half as many after each look that let next to none of
+    /// them go, and twice as many once they go again.
+    #[test]
+    fn looks_over_the_line_ask_fewer_held_copies_while_none_go() {
+        // The first look: all 58,000; none went.
+        assert_eq!(held_part_next(usize::MAX, 58_000, 58_000, 0), 29_000);
+        assert_eq!(held_part_next(29_000, 58_000, 29_000, 0), 14_500);
+        assert_eq!(held_part_next(14_500, 58_000, 14_500, 12), 7_250);
+        // Never under the least, however few go.
+        assert_eq!(held_part_next(7_250, 58_000, 7_250, 0), HELD_LEAST);
+        assert_eq!(held_part_next(HELD_LEAST, 58_000, HELD_LEAST, 0), HELD_LEAST);
+        // Some go, fewer than an eighth: as many again.
+        assert_eq!(held_part_next(HELD_LEAST, 58_000, HELD_LEAST, 100), HELD_LEAST);
+        // An eighth or more went (the title gives slots up): twice as many,
+        // and all of them soon.
+        assert_eq!(held_part_next(HELD_LEAST, 58_000, HELD_LEAST, 600), 2 * HELD_LEAST);
+        assert_eq!(held_part_next(40_000, 58_000, 40_000, 9_000), 80_000);
+        assert_eq!(held_part_next(80_000, 50_000, 50_000, 0), 25_000);
+        // Fewer held than the least: all of them, at every look.
+        assert_eq!(held_part_next(usize::MAX, 900, 900, 0), HELD_LEAST);
+        // A look that asked none (enough went before it reached them): as it was.
+        assert_eq!(held_part_next(14_500, 58_000, 0, 0), 14_500);
     }
 
     #[test]
@@ -6876,15 +7127,24 @@ float4 lit() : SV_Target { return 1.0; }
         let most = 3072 * MIB;
         // The SeriesS profile on an 8 GB card: the targets stay at 390 MB,
         // and 195 MB is kept where the flat reserve kept 2,682 MB.
-        assert_eq!(targets_kept_from_peak(most, 390 * MIB, 390 * MIB), 195 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 390 * MIB, 390 * MIB, 5_000, 20_000), 195 * MIB);
+        // (They never make a quarter of the room: kept however long they stand.)
+        assert_eq!(targets_kept_from_peak(most, 390 * MIB, 390 * MIB, 600_000, 20_000), 195 * MIB);
         // A world's first frames: half as much again as their peak so far.
-        assert_eq!(targets_kept_from_peak(most, 650 * MIB, 650 * MIB), 325 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 650 * MIB, 650 * MIB, 5_000, 20_000), 325 * MIB);
         // 1440p: the peak passes what the switch allows; never more than it.
-        assert_eq!(targets_kept_from_peak(most, 2900 * MIB, 2900 * MIB), 172 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 2900 * MIB, 2900 * MIB, 5_000, 20_000), 172 * MIB);
         // A scene's targets given back: the peak still holds what they may want.
-        assert_eq!(targets_kept_from_peak(most, 0, 2900 * MIB), most);
+        assert_eq!(targets_kept_from_peak(most, 0, 2900 * MIB, 5_000, 20_000), most);
         // Nothing made yet: at least 256 MiB.
-        assert_eq!(targets_kept_from_peak(most, 0, 0), 256 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 0, 0, 5_000, 20_000), 256 * MIB);
+        // 1080p shown at 1440p on a 16 GB card: the targets level off at
+        // 2,129 MB, and 943 MB stayed kept for the run. Once they have stood
+        // for the settle time nothing is kept; while they grow, and with the
+        // settle switched off, as before.
+        assert_eq!(targets_kept_from_peak(most, 2129 * MIB, 2129 * MIB, 5_000, 20_000), 943 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 2129 * MIB, 2129 * MIB, 20_000, 20_000), 0);
+        assert_eq!(targets_kept_from_peak(most, 2129 * MIB, 2129 * MIB, 600_000, 0), 943 * MIB);
     }
 
     /// A placed texture viewed from a later level has a host copy of that

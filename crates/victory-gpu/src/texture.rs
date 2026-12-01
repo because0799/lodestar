@@ -3070,7 +3070,10 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         None
     };
     let upload_bytes = gpu.as_ref().map_or(total, |g| g.raw.bytes);
-    let pooled_piece = if gpu.is_some() { None } else { crate::pool::staging(host, upload_bytes) };
+    // Made for one upload and never looked at again (the field `once`): its
+    // piece comes from blocks of such buffers (`crate::pool::staging`).
+    let for_one_upload = once() && !on_demand && PICKING.get().is_some();
+    let pooled_piece = if gpu.is_some() { None } else { crate::pool::staging(host, upload_bytes, for_one_upload) };
     let (piece, buffer, base, data) = match pooled_piece {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
@@ -3116,7 +3119,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         read,
         serial: copy.serial,
         holds: copy.holds.clone(),
-        once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
+        once: std::sync::atomic::AtomicBool::new(for_one_upload),
         bytes: upload_bytes,
         memory,
         last: Mutex::default(),

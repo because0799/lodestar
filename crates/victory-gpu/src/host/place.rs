@@ -125,6 +125,15 @@ fn reads(rule: Stored, placing: bool, src: usize, len: usize, dst_copy: bool, de
 /// Constants read on the card directly from a placed copy's host copy.
 pub(super) static CONSTANTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether the card buffers of placed constants ([`HostList::place_constant`])
+/// come from the lists' stock of card buffers and go back to it
+/// (`VICTORY_PLACED_POOL=0`: each recording makes its own and drops it, as
+/// before).
+pub(super) fn placed_pooled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| uav_pool::uav_pool() && std::env::var_os("VICTORY_PLACED_POOL").is_none_or(|v| v != "0"))
+}
+
 /// Whether constant buffers reading bytes written earlier in the same list by
 /// [`HostList::place_copy`] are snapshotted on the GPU (`VICTORY_PLACED_CONSTANTS=0`: off).
 fn placed_constants() -> bool {
@@ -846,8 +855,16 @@ impl HostList {
             (from, slot)
         };
         if cbv_slot.is_none() {
-            let cap = alloc.max(64 << 10);
-            let buf = host.uav_buffer(cap)?;
+            // From the lists' stock of card buffers, and back to it at the
+            // list's reset ([`placed_pooled`]): a recording that placed
+            // constants made a buffer of its own and dropped it at its reset,
+            // 88 new card buffers a second standing in the first room, each
+            // waited for until resident on the thread that translates the
+            // list (14,939 waits, 4.7 s, in a run of three minutes; most of
+            // the "new memory waited for", 2026-12-01).
+            let pooled = placed_pooled();
+            let cap = if pooled { uav_pool::uav_bucket_size(alloc.max(64 << 10)) } else { alloc.max(64 << 10) };
+            let buf = if pooled { uav_pool::take_uav(host, cap)? } else { host.uav_buffer(cap)? };
             name(&buf, || "placed constants on the card".into());
             let old = {
                 let mut deferred = self.deferred();
@@ -856,15 +873,28 @@ impl HostList {
                         let at = *used;
                         *used += alloc;
                         cbv_slot = Some((existing.clone(), at, true));
+                        // (The one just taken was not needed: common, untouched.)
+                        if pooled {
+                            deferred.retired_uavs.push((buf, cap));
+                        }
                         None
                     }
                     _ => {
                         cbv_slot = Some((buf.clone(), 0, false));
-                        deferred.placed_cbv.replace((buf, cap, alloc)).map(|(b, _, _)| b)
+                        let old = deferred.placed_cbv.replace((buf, cap, alloc)).map(|(b, c, _)| (b, c));
+                        match old {
+                            // Read by the draws so far: common again when the list closes
+                            // (`HostList::placed_common`).
+                            Some(old) if pooled => {
+                                deferred.placed_full.push(old);
+                                None
+                            }
+                            old => old,
+                        }
                     }
                 }
             };
-            if let Some(old) = old {
+            if let Some((old, _)) = old {
                 self.keep(&old);
             }
         }

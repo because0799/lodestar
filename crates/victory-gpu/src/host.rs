@@ -399,6 +399,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
     MAPPED[2].fetch_max(us, Ordering::Relaxed);
+    WAIT_SITES[1].note(0, us);
     let n = MAPPED[0].load(Ordering::Relaxed);
     if n == 1 || n.is_multiple_of(200) {
         tracing::info!(
@@ -412,6 +413,25 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
 
 /// Times, microseconds and the longest of [`mapped`].
 static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Who makes the new memory that is waited for: the callers of [`resident`]
+/// and of [`mapped`], by the microseconds they waited (`crate::whence`).
+static WAIT_SITES: [crate::whence::Sites; 2] = [const { crate::whence::Sites::new() }; 2];
+
+/// [`WAIT_SITES`], for the log: every half minute.
+fn wait_sites_line() {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = now_ms();
+    if now < NEXT.load(Ordering::Relaxed) {
+        return;
+    }
+    NEXT.store(now + 30_000, Ordering::Relaxed);
+    for (sites, what) in WAIT_SITES.iter().zip(["new memory waited for until resident", "new card memory waited for until mapped"]) {
+        if let Some(line) = sites.line(what, 1e3, "ms") {
+            tracing::info!("{line}");
+        }
+    }
+}
 
 /// Runs `f` on the dedicated `COPY` queue under `ASIDE`'s lock, then signals
 /// and waits for completion so GPU page-table updates (`UpdateTileMappings`)
@@ -490,6 +510,7 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
+    WAIT_SITES[0].note(0, us);
     static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = RESIDENT[0].load(Ordering::Relaxed);
     if n >= 1000 * (SAID.load(Ordering::Relaxed) + 1) {
@@ -701,13 +722,35 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
+    ram_idle_at(effective, keep_freed() && !crate::residency::limited_host_ram(), ram_keep_line())
 }
 
+/// The PC's free memory, in bytes, from which idle windows of title memory
+/// and staging buffers are kept five minutes ([`ram_idle_ms`]):
+/// `VICTORY_RAM_KEEP_GIB` (12 unset, 1 at the least). Under the line they go
+/// after ten seconds and are made and filled again at their next use. On a
+/// 64 GB PC whose other programs hold 20 GB the game with ray tracing
+/// leaves 7 to 9 GB free, so it ran under the line all the time (our port,
+/// 2026-12-01: 33,000 page faults a second against 13,000 for a build that
+/// leaves 12.9 GB).
+fn ram_keep_line() -> u64 {
+    static LINE: OnceLock<u64> = OnceLock::new();
+    *LINE.get_or_init(|| {
+        let gib = std::env::var("VICTORY_RAM_KEEP_GIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(12);
+        gib.max(1) << 30
+    })
+}
+
+#[cfg(test)]
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
+    ram_idle_at(avail_phys, keep, 12 << 30)
+}
+
+/// [`ram_idle_for`] with the line of [`ram_keep_line`] given.
+fn ram_idle_at(avail_phys: Option<u64>, keep: bool, line: u64) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     const KEPT_MS: u64 = 300_000;
-    if keep && avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
+    if keep && avail_phys.is_some_and(|avail| avail >= line) {
         return KEPT_MS;
     }
     const NORMAL_MS: u64 = 10_000;
@@ -770,6 +813,7 @@ fn sweep() {
     {
         return;
     }
+    let started = std::time::Instant::now();
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
@@ -787,9 +831,74 @@ fn sweep() {
     crate::pool::room(video);
     memory_now(video);
     crate::pipeline::trim_library();
+    // By part ([`SWEEP_PARTS`]): the submitting thread stands for all of it.
+    let began = std::time::Instant::now();
+    let us = |since: std::time::Instant| since.elapsed().as_micros() as u64;
+    SWEEP_PARTS[6].fetch_add(began.duration_since(started).as_micros() as u64, Ordering::Relaxed);
     crate::shadow::let_go_idle();
+    SWEEP_PARTS[3].fetch_add(us(began), Ordering::Relaxed);
+    let at = std::time::Instant::now();
     crate::texture::let_go_idle();
+    SWEEP_PARTS[4].fetch_add(us(at), Ordering::Relaxed);
+    let at = std::time::Instant::now();
     crate::resource::let_go_idle();
+    SWEEP_PARTS[5].fetch_add(us(at), Ordering::Relaxed);
+    SWEEP_PARTS[0].fetch_add(1, Ordering::Relaxed);
+    SWEEP_PARTS[7].fetch_max(us(started), Ordering::Relaxed);
+}
+
+/// Since the last frame line, the sweeps ([`sweep`]) by part, in
+/// microseconds: how many ran, the settles made for them behind flights
+/// (their time and the longest; `Host::submit`), the windows of title memory,
+/// the texture staging, the host copies of textures (with the slot eviction,
+/// [`crate::resource::SLOT_PASS_US`]), the rest before them, the longest
+/// whole sweep without its settle, and how many settles. The submitting
+/// thread does all of it between two submissions: with the card past the
+/// texture queue's line the sweeps came every 1.5 s and each took a frame of
+/// 110 to 140 ms where the others took 36 (2026-12-01), and nothing said
+/// which part.
+pub(crate) static SWEEP_PARTS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+/// [`SWEEP_PARTS`], for the frame-rate line.
+fn sweep_parts_line() {
+    let p = SWEEP_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if p[0] == 0 {
+        return;
+    }
+    let slot = crate::resource::SLOT_PASS_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let each = |sum: u64, n: u64| sum as f64 / 1e3 / n.max(1) as f64;
+    tracing::info!(
+        "sweeps since the last line: {} on the submitting thread, {:.2} ms each (the longest {:.1}): windows of title memory \
+         {:.2}, texture staging {:.2}, host copies of textures {:.2} (of it {} passes of slot eviction {:.2} ms each, the longest \
+         {:.1}), the rest {:.2}; {} of them behind flights after a settle of {:.1} ms each (the longest {:.1}; \
+         VICTORY_SWEEP_AHEAD=1: no settle)",
+        p[0],
+        each(p[3] + p[4] + p[5] + p[6], p[0]),
+        p[7] as f64 / 1e3,
+        each(p[3], p[0]),
+        each(p[4], p[0]),
+        each(p[5], p[0]),
+        slot[0],
+        each(slot[1], slot[0]),
+        slot[2] as f64 / 1e3,
+        each(p[6], p[0]),
+        p[8],
+        each(p[1], p[8]),
+        p[2] as f64 / 1e3
+    );
+    let held = crate::resource::HELD_LOOKS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if held[0] > 0 {
+        let a_look = |n: u64| n as f64 / held[0] as f64;
+        tracing::info!(
+            "looks for textures to let go over the card's line since the last line: {}; a look had {:.0} idle copies an earlier \
+             look found held (a slot shows them), asked {:.0} of them again and {:.1} of those went \
+             (VICTORY_TEXTURE_LOOK_PART=0: all asked at every look)",
+            held[0],
+            a_look(held[1]),
+            a_look(held[2]),
+            a_look(held[3])
+        );
+    }
 }
 
 /// Once a second at info: the process's committed memory and the card's
@@ -1850,7 +1959,13 @@ pub(crate) struct HostList {
     /// Its command allocator and when it was made ([`now_ms`]): with
     /// [`allocator_trim`] a reset now and then takes a new one, and the old
     /// one, which keeps the most memory its list ever recorded into it, goes.
-    allocator: Mutex<(ID3D12CommandAllocator, u64)>,
+    /// None with shared allocators ([`allocs`]): `loan` then.
+    allocator: Mutex<Option<(ID3D12CommandAllocator, u64)>>,
+    /// With shared allocators: the allocator the list's recording lies in
+    /// (none while it holds no recording: made idle, [`HostList::reset_idle`]).
+    loan: Mutex<Option<allocs::Loan>>,
+    /// With shared allocators: whether the list is open for recording.
+    open: std::sync::atomic::AtomicBool,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -1974,6 +2089,16 @@ impl Drop for HostList {
         if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
         }
+        // With a shared allocator: its recording is done with (a list goes
+        // only after its submissions have run, or was never submitted).
+        if let Some(loan) = self.loan.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            if *self.open.get_mut() {
+                // SAFETY: our list, open; nothing runs it.
+                let _ = unsafe { self.list.Close() };
+                allocs::closed(&loan);
+            }
+            allocs::done(loan);
+        }
         let mut uavs = Vec::new();
         if let Some(card) = self.card_budget.take().flatten() {
             uavs.push((card, uav_pool::CARD_BUDGET_BYTES));
@@ -2004,7 +2129,9 @@ pub(crate) static PRELUDES_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atom
 /// runs on the card is the same: those lists are empty either way.
 fn fresh_open() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FRESH_OPEN").is_none_or(|v| v != "0"))
+    // (Not with shared allocators: a list left open keeps an allocator to
+    // itself, which is what they are to spare.)
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FRESH_OPEN").is_none_or(|v| v != "0") && !allocs::on())
 }
 
 /// Since the last frame line: host lists left open ([`fresh_open`]), the
@@ -3843,6 +3970,267 @@ enum Step {
     Placed(place::Placed),
 }
 
+/// A list's steps ([`Deferred::copies`]): a vector whose room, past
+/// [`STEPS_KEPT`] bytes, is on loan from [`SPARE_STEPS`] and goes back there
+/// at the list's reset.
+///
+/// A list kept the room of its largest recording for good ("preserving heap
+/// allocations for reuse"). Some 2,100 host lists are alive, a frame records
+/// about 200 of them, and which list takes which recording changes from
+/// frame to frame, so in time every one of them held the room of a large
+/// recording: 1,018 vectors of 465 KB on average 100 s into a run (474 MB,
+/// with the lists' refresh sets most of the 996 MB our heap held in blocks
+/// of 64 KiB to 1 MiB, 2026-12-01 `VICTORY_HEAP_SITES=1`), 1.9 GB after
+/// two and a half minutes at a street, and still growing. With the room on
+/// loan, what is held is what the recordings in the air need.
+/// `VICTORY_STEPS_SPARE=0`: each list keeps its own, as before.
+#[derive(Default)]
+struct Steps(Vec<Step>);
+
+impl std::ops::Deref for Steps {
+    type Target = Vec<Step>;
+    fn deref(&self) -> &Vec<Step> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Steps {
+    fn deref_mut(&mut self) -> &mut Vec<Step> {
+        &mut self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a Steps {
+    type Item = &'a Step;
+    type IntoIter = std::slice::Iter<'a, Step>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+/// The bytes of steps a list keeps room for over its reset.
+const STEPS_KEPT: usize = 64 << 10;
+/// The most vectors [`SPARE_STEPS`] keeps, and the most bytes of room in
+/// them: about the large recordings of a frame or two (those in the air hold
+/// theirs).
+const STEPS_SPARE_MOST: (usize, usize) = (512, 192 << 20);
+
+/// An empty vector of steps kept for the next list that needs its room.
+struct SpareSteps(Vec<Step>);
+
+// SAFETY: it holds no step (it is cleared before it is given), only room.
+unsafe impl Send for SpareSteps {}
+
+/// Vectors of steps no list holds, the smallest first ([`Steps`]).
+static SPARE_STEPS: Mutex<Vec<SpareSteps>> = Mutex::new(Vec::new());
+
+/// Since the start: vectors taken from [`SPARE_STEPS`], given to it, and
+/// let go because it was full.
+static STEPS_SPARED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn steps_spare() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STEPS_SPARE").is_none_or(|v| v != "0"))
+}
+
+/// Which of spare vectors with `rooms` steps of room (the smallest first) a
+/// list takes that needs room for `need` and has `has`: the smallest with
+/// room for twice the need (it is still growing: one that just fits is
+/// changed for the next at once), else the largest if that is more than the
+/// list has.
+fn spare_for(rooms: &[usize], need: usize, has: usize) -> Option<usize> {
+    let i = rooms.partition_point(|&room| room < need.saturating_mul(2));
+    if i < rooms.len() {
+        Some(i)
+    } else {
+        rooms.last().is_some_and(|&room| room > has && room >= need).then(|| rooms.len() - 1)
+    }
+}
+
+/// What the spares do with a vector of `room` steps given to them while
+/// they hold `rooms` (the smallest first): `Some(None)` it is kept,
+/// `Some(Some(i))` it is kept in place of the one at `i`, the smallest, which
+/// is freed (the spares are full and it has more room), `None` it is freed.
+/// A stock full of small vectors freed every large one given to it, and the
+/// large recordings, which are the ones that want it, grew theirs anew each
+/// time (first try, 2026-12-01: 7,536 freed against 717 taken).
+fn spare_keeps(rooms: &[usize], room: usize, most: (usize, usize)) -> Option<Option<usize>> {
+    let bytes = |steps: usize| steps * size_of::<Step>();
+    let held: usize = rooms.iter().map(|&r| bytes(r)).sum();
+    if rooms.len() < most.0 && held + bytes(room) <= most.1 {
+        Some(None)
+    } else if rooms.first().is_some_and(|&smallest| smallest < room) && held - bytes(rooms[0]) + bytes(room) <= most.1 {
+        Some(Some(0))
+    } else {
+        None
+    }
+}
+
+impl Steps {
+    /// As `Vec::push` (which every recording site calls by this name): a
+    /// full vector past [`STEPS_KEPT`] takes room from the spares first.
+    fn push(&mut self, step: Step) {
+        if self.0.len() == self.0.capacity() {
+            self.room_for(1);
+        }
+        self.0.push(step);
+    }
+
+    /// Before `more` steps are added: if they do not fit and the vector is
+    /// past what a list keeps, a spare vector with more room takes the steps
+    /// (the list's own goes to the spares or is freed). Else nothing: the
+    /// vector grows as vectors do.
+    fn room_for(&mut self, more: usize) {
+        let need = self.0.len() + more;
+        if need <= self.0.capacity() || need * size_of::<Step>() <= STEPS_KEPT || !steps_spare() {
+            return;
+        }
+        let spare = {
+            let mut spares = SPARE_STEPS.lock().unwrap_or_else(|e| e.into_inner());
+            let rooms: Vec<usize> = spares.iter().map(|s| s.0.capacity()).collect();
+            spare_for(&rooms, need, self.0.capacity()).map(|i| spares.remove(i))
+        };
+        if let Some(SpareSteps(mut big)) = spare {
+            STEPS_SPARED[0].fetch_add(1, Ordering::Relaxed);
+            big.append(&mut self.0);
+            give_steps(std::mem::replace(&mut self.0, big));
+        }
+    }
+
+    /// As `Vec::clear`, at the list's reset: room past [`STEPS_KEPT`] goes to
+    /// the spares.
+    fn reset(&mut self) {
+        self.0.clear();
+        if self.0.capacity() * size_of::<Step>() > STEPS_KEPT && steps_spare() {
+            give_steps(std::mem::take(&mut self.0));
+        }
+    }
+}
+
+/// An empty vector of steps for [`SPARE_STEPS`], if it is worth keeping and
+/// there is a place for it ([`spare_keeps`]); else it is freed.
+fn give_steps(steps: Vec<Step>) {
+    debug_assert!(steps.is_empty());
+    if steps.capacity() * size_of::<Step>() <= STEPS_KEPT {
+        return;
+    }
+    let freed = {
+        let mut spares = SPARE_STEPS.lock().unwrap_or_else(|e| e.into_inner());
+        let rooms: Vec<usize> = spares.iter().map(|s| s.0.capacity()).collect();
+        match spare_keeps(&rooms, steps.capacity(), STEPS_SPARE_MOST) {
+            Some(instead) => {
+                let freed = instead.map(|i| spares.remove(i));
+                let at = spares.partition_point(|s| s.0.capacity() < steps.capacity());
+                spares.insert(at, SpareSteps(steps));
+                STEPS_SPARED[1].fetch_add(1, Ordering::Relaxed);
+                freed
+            }
+            None => Some(SpareSteps(steps)),
+        }
+    };
+    // (Freed with the stock's lock let go.)
+    if freed.is_some() {
+        STEPS_SPARED[2].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// For the frame-rate line: [`SPARE_STEPS`] now (vectors, bytes of room)
+/// and [`STEPS_SPARED`].
+fn spare_steps_line() -> String {
+    let (n, bytes) = {
+        let spares = SPARE_STEPS.lock().unwrap_or_else(|e| e.into_inner());
+        (spares.len(), spares.iter().map(|s| s.0.capacity() * size_of::<Step>()).sum::<usize>())
+    };
+    let [taken, given, freed] = [0, 1, 2].map(|i| STEPS_SPARED[i].load(Ordering::Relaxed));
+    format!(
+        "room for lists' steps kept between lists (VICTORY_STEPS_SPARE=0: each list keeps its own): {n} vectors {} MB spare \
+         now, a step is {} bytes; since the start {taken} taken by a list, {given} given back, {freed} freed as the spares were full",
+        bytes >> 20,
+        size_of::<Step>()
+    )
+}
+
+#[cfg(test)]
+mod steps_tests {
+    use super::*;
+
+    /// A list that needs room takes the smallest spare vector with room to
+    /// grow into, else the largest if that helps; the spares keep the largest
+    /// vectors given to them.
+    #[test]
+    fn the_spares_keep_the_large_vectors_and_give_room_to_grow() {
+        // The smallest with twice the need.
+        assert_eq!(spare_for(&[100, 1000, 5000], 400, 300), Some(1));
+        assert_eq!(spare_for(&[100, 1000, 5000], 600, 300), Some(2));
+        // None has twice the need: the largest, if it holds the need and more than the list has.
+        assert_eq!(spare_for(&[100, 500], 400, 300), Some(1));
+        assert_eq!(spare_for(&[100, 350], 400, 300), None);
+        assert_eq!(spare_for(&[100, 500], 400, 500), None);
+        assert_eq!(spare_for(&[], 400, 300), None);
+        // Room in the stock: kept.
+        let step = size_of::<Step>();
+        assert_eq!(spare_keeps(&[2000, 3000], 2500, (4, 1 << 30)), Some(None));
+        // Full by count: a larger one takes the smallest one's place, a smaller one is freed.
+        assert_eq!(spare_keeps(&[2000, 3000], 2500, (2, 1 << 30)), Some(Some(0)));
+        assert_eq!(spare_keeps(&[2000, 3000], 1500, (2, 1 << 30)), None);
+        // Full by bytes: the same, and only if it then fits.
+        assert_eq!(spare_keeps(&[2000, 3000], 2500, (8, 5600 * step)), Some(Some(0)));
+        assert_eq!(spare_keeps(&[2000, 3000], 2500, (8, 5200 * step)), None);
+        assert_eq!(spare_keeps(&[2000, 3000], 9000, (8, 5600 * step)), None);
+        assert_eq!(spare_keeps(&[], 9000, (8, 5600 * step)), None);
+    }
+
+    /// A list's steps past what it keeps go to the spares at its reset, and
+    /// the next list that needs the room takes them from there.
+    #[test]
+    fn room_for_steps_goes_from_list_to_list() {
+        if !steps_spare() {
+            return;
+        }
+        let kept = STEPS_KEPT / size_of::<Step>();
+        let before = [0, 1].map(|i| STEPS_SPARED[i].load(Ordering::Relaxed));
+        // A small recording keeps its own room over the reset.
+        let mut small = Steps::default();
+        for i in 0..kept / 2 {
+            small.push(Step::Copy(i, i, 1));
+        }
+        let room = small.capacity();
+        small.reset();
+        assert!(small.is_empty());
+        assert_eq!(small.capacity(), room, "a small vector keeps its room");
+        // A large one gives it up.
+        let mut large = Steps::default();
+        for i in 0..kept * 8 {
+            large.push(Step::Copy(i, i, 1));
+        }
+        assert_eq!(large.len(), kept * 8);
+        assert!(matches!(large[kept * 8 - 1], Step::Copy(a, _, _) if a == kept * 8 - 1));
+        let room = large.capacity();
+        large.reset();
+        assert_eq!(large.capacity(), 0, "a large vector's room goes to the spares");
+        assert!(STEPS_SPARED[1].load(Ordering::Relaxed) > before[1]);
+        // The next large recording takes room from the spares (this one, or
+        // one another test's thread gave) once it is past what a list keeps,
+        // and its steps are all there, in order.
+        let mut next = Steps::default();
+        for i in 0..kept * 4 {
+            next.push(Step::Copy(i, 0, 0));
+        }
+        assert!(STEPS_SPARED[0].load(Ordering::Relaxed) > before[0], "room was taken from the spares");
+        assert!(next.capacity() >= kept * 4);
+        assert!(next.iter().enumerate().all(|(i, s)| matches!(s, Step::Copy(a, 0, 0) if *a == i)));
+        // Steps put in the middle (the refreshes that were still to come).
+        next.room_for(room);
+        let at = 10;
+        next.splice(at..at, (0..room).map(|i| Step::Copy(usize::MAX, i, 0)));
+        assert_eq!(next.len(), kept * 4 + room);
+        assert!(matches!(next[at], Step::Copy(usize::MAX, 0, 0)));
+        assert!(matches!(next[at + room], Step::Copy(a, 0, 0) if a == at));
+        next.reset();
+        assert_eq!(next.capacity(), 0);
+    }
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -3850,7 +4238,7 @@ enum Step {
 struct Deferred {
     framegen_camera: crate::streamline::fsr::camera::Recording,
     /// Destination, source, bytes.
-    copies: Vec<Step>,
+    copies: Steps,
     uploads: Vec<ID3D12Resource>,
     /// Copy sources from [`HostList::upload`]'s pool: the buffer, its size
     /// class, whether it is a shared buffer. Given back to the pool when the
@@ -3919,6 +4307,11 @@ struct Deferred {
     /// Current per-recording GPU buffer `(buffer, capacity, used)` for
     /// inline placed constant snapshots ([`place`]).
     placed_cbv: Option<(ID3D12Resource, u64, u64)>,
+    /// The buffers of placed constants this recording filled and took
+    /// another after, with their capacity: read by its draws, so left in
+    /// `GENERIC_READ` until `HostList::close` returns them to `COMMON`
+    /// ([`place::placed_pooled`]).
+    placed_full: Vec<(ID3D12Resource, u64)>,
     /// Device-local buffers of `HostList::between` left in `COPY_SOURCE` until
     /// `HostList::close` returns them to `COMMON`.
     between_uavs: Vec<(ID3D12Resource, u64)>,
@@ -3955,16 +4348,37 @@ impl Deferred {
         uav_pool::retire_uavs(uavs);
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
-        self.copies.clear();
+        self.copies.reset();
         self.uploads.clear();
         self.prelude_uploads.clear();
         self.upload_bytes = 0;
         self.kept.clear();
         self.bound.clear();
-        self.refreshed.clear();
-        self.gpu_written.clear();
-        self.filled.clear();
-        self.constants.clear();
+        // The sets and maps of what was refreshed, written and filled: those
+        // grown past a few thousand entries go (their room is of the same
+        // sizes as the steps', and as many lists held it: [`Steps`]); the
+        // small ones keep their room, as before.
+        const ENTRIES_KEPT: usize = 1024;
+        if self.refreshed.capacity() > ENTRIES_KEPT && steps_spare() {
+            self.refreshed = Default::default();
+        } else {
+            self.refreshed.clear();
+        }
+        if self.gpu_written.capacity() > ENTRIES_KEPT && steps_spare() {
+            self.gpu_written = Default::default();
+        } else {
+            self.gpu_written.clear();
+        }
+        if self.filled.capacity() > ENTRIES_KEPT && steps_spare() {
+            self.filled = Default::default();
+        } else {
+            self.filled.clear();
+        }
+        if self.constants.capacity() > ENTRIES_KEPT && steps_spare() {
+            self.constants = Default::default();
+        } else {
+            self.constants.clear();
+        }
         self.batch_writes = None;
         self.textures.clear();
         self.writes.clear();
@@ -3976,7 +4390,10 @@ impl Deferred {
         self.framegen_camera = Default::default();
         self.detiles.clear();
         self.placed_written.clear();
+        // (Those of a recording that was closed are among `retired_uavs`,
+        // common; one never closed drops its own, in the state it is in.)
         self.placed_cbv = None;
+        self.placed_full.clear();
     }
 }
 
@@ -6343,6 +6760,7 @@ mod fill_wait;
 pub(crate) mod indirects;
 mod font;
 mod lazy;
+mod allocs;
 #[cfg(test)]
 mod membench;
 pub(crate) mod gaps;
@@ -6765,15 +7183,30 @@ impl Host {
     fn make_list(&self) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
-                None,
-            )?;
+            // With shared allocators ([`allocs`]): a list made closed, with
+            // no allocator of its own, and opened on a shared one.
+            let shared = if allocs::on() { self.device.cast::<ID3D12Device4>().ok() } else { None };
+            let (allocator, list, loan) = match shared {
+                Some(device) => {
+                    let list: ID3D12GraphicsCommandList =
+                        device.CreateCommandList1(0, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_FLAG_NONE)?;
+                    let loan = allocs::open(&self.device)?;
+                    list.Reset(loan.allocator(), None)?;
+                    (None, list, Some(loan))
+                }
+                None => {
+                    let allocator: ID3D12CommandAllocator = self
+                        .device
+                        .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                    let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
+                        0,
+                        D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        &allocator,
+                        None,
+                    )?;
+                    (Some((allocator, now_ms())), list, None)
+                }
+            };
             let prelude = Mutex::new(None);
             if !lazy_prelude() {
                 *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude().map(|p| (p, now_ms()));
@@ -6805,7 +7238,9 @@ impl Host {
             let meter = crate::cardmeter::begin(&list, crate::cardmeter::Kind::Lists).raw();
             let crumbs = crate::crumbs::List::of(&self.device, &list);
             Ok(HostList {
-                allocator: Mutex::new((allocator, now_ms())),
+                allocator: Mutex::new(allocator),
+                loan: Mutex::new(loan),
+                open: std::sync::atomic::AtomicBool::new(true),
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -8989,7 +9424,12 @@ impl Host {
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + self.sweep_every_ms() {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
+            let began = std::time::Instant::now();
             self.settle(&mut submitted, WHY_SYNC);
+            let us = began.elapsed().as_micros() as u64;
+            SWEEP_PARTS[1].fetch_add(us, Ordering::Relaxed);
+            SWEEP_PARTS[2].fetch_max(us, Ordering::Relaxed);
+            SWEEP_PARTS[8].fetch_add(1, Ordering::Relaxed);
             settled_for_sweep = true;
             if upcheck::on() {
                 upcheck::at_rest(self);
@@ -9867,6 +10307,11 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        // With a shared allocator, a list that is not open (one from the
+        // pool, which holds no recording): nothing to close.
+        if self.allocator.lock().unwrap_or_else(|e| e.into_inner()).is_none() && !self.open.load(Ordering::Acquire) {
+            return;
+        }
         let _closing = crate::timeline::span("closing a host list");
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
@@ -9883,6 +10328,7 @@ impl HostList {
         }
         self.batches_common();
         self.between_common();
+        self.placed_common();
         self.card_budget_out();
         if !coming_at_submit() {
             self.take_coming();
@@ -9905,10 +10351,63 @@ impl HostList {
         self.crumbs.closing();
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            // What was recorded into it, as far as the notes tell (diagnostics
+            // builds): the host says only that some command was invalid, and
+            // names it to the debug layer alone, which a PC need not have.
+            #[cfg(feature = "diagnostics")]
+            {
+                let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+                let from = notes.len().saturating_sub(400);
+                let mut text = format!(
+                    "the list that did not close: {} commands noted, the last {} (a host range a copy reads after its text):",
+                    notes.len(),
+                    notes.len() - from
+                );
+                for (i, (op, range)) in notes.iter().enumerate().skip(from) {
+                    text.push_str(&format!("\n    {i}: {}", &op[..op.len().min(400)]));
+                    if let Some((at, len)) = range {
+                        text.push_str(&format!(" | host {at:#x}+{len:#x}"));
+                    }
+                }
+                tracing::error!("{text}");
+            }
+            // What every build knows of the list: what it carries beside the
+            // title's commands, the pipelines bound in it, and its draws and
+            // dispatches by their crumbs (`VICTORY_CRUMBS`). Three runs ended
+            // here on 2026-12-01, each at the same moment of the opening
+            // cutscene (the title's clock at 87.1 to 87.6 s), and nothing
+            // named the list.
+            {
+                let (steps, backs, texture_backs, back_wanted, placed) = {
+                    let d = self.deferred();
+                    (d.copies.len(), d.backs.len(), d.texture_backs.len(), d.back_wanted.len(), d.placed_full.len())
+                };
+                let twins: Vec<String> = self
+                    .twins
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .map(|u| format!("needs {:?} behind {:?} writing {} late {} plane {}", u.needs, u.behind, u.writing, u.late, u.twin.plane.is_some()))
+                    .collect();
+                let pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                tracing::error!(
+                    "the list that did not close: {} title calls, {steps} steps for its submission, {backs} read-backs of buffers and \
+                     {texture_backs} of textures ({back_wanted} still wanted), {placed} buffers of placed constants, scratch for \
+                     indirect records {}, batches of clamps {}, a mesh pipeline bound {}, uploads for its prelude {}; depth twins \
+                     {twins:?}; pipelines bound {pipelines:?}; {}",
+                    self.title_calls.load(Ordering::Relaxed),
+                    self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+                    self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1,
+                    self.mesh_bound.load(Ordering::Relaxed),
+                    self.has_prelude_uploads.load(Ordering::Relaxed),
+                    self.crumbs.said(64).unwrap_or_else(|| "no crumbs (VICTORY_CRUMBS=1 keeps its draws and dispatches)".to_owned()),
+                );
+            }
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        self.shared_closed();
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -9929,6 +10428,8 @@ impl HostList {
         let found = coming.wait();
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
+        // (Room from the spares first: the splice grows the vector by itself.)
+        deferred.copies.room_for(found.len());
         deferred
             .copies
             .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
@@ -9981,6 +10482,7 @@ impl HostList {
         FRESH_OPEN[2].fetch_add(1, Ordering::Relaxed);
         // SAFETY: our list, open; what went into it goes with the reset.
         let _ = unsafe { self.list.Close() };
+        self.shared_closed();
         false
     }
 
@@ -10041,6 +10543,87 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        self.reset_to(true);
+    }
+
+    /// [`HostList::reset`] for a list that goes to the pool of lists that
+    /// have run (`crate::list::recycle`): with shared allocators ([`allocs`])
+    /// it is left closed and holds no allocator until a list of the title's
+    /// takes it and resets it; otherwise open and empty, as before.
+    pub(crate) fn reset_idle(&self) {
+        self.reset_to(false);
+    }
+
+    /// With shared allocators: the list holds no recording (it came from the
+    /// pool and nothing opened it since). Such a list must not be handed to
+    /// the card: the host list object still stands for whatever it last
+    /// recorded, in an allocator that has moved on. (With an allocator of its
+    /// own a list from the pool is open and empty, and runs as nothing.)
+    pub(crate) fn idle(&self) -> bool {
+        self.allocator.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+            && !self.open.load(Ordering::Acquire)
+            && self.loan.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    }
+
+    /// With shared allocators and a list from the pool, which is closed and
+    /// holds none: opened now, for a caller that records into it without a
+    /// reset of the title's (a list cut at a wait). Otherwise nothing.
+    pub(crate) fn ensure_open(&self) {
+        if self.allocator.lock().unwrap_or_else(|e| e.into_inner()).is_some() || self.open.load(Ordering::Acquire) {
+            return;
+        }
+        self.reopen(true);
+        self.meter
+            .store(crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(), Ordering::Relaxed);
+    }
+
+    /// With a shared allocator: the list's last recording is done with (its
+    /// submissions have run), and with `open` the list opens on an allocator
+    /// for its next one.
+    fn reopen(&self, open: bool) {
+        let mut loan = self.loan.lock().unwrap_or_else(|e| e.into_inner());
+        if self.open.swap(false, Ordering::AcqRel) {
+            // Reset while open: a recording nobody closed goes with the reset.
+            // SAFETY: our list, open.
+            let _ = unsafe { self.list.Close() };
+            if let Some(held) = loan.as_ref() {
+                allocs::closed(held);
+            }
+        }
+        if let Some(old) = loan.take() {
+            allocs::done(old);
+        }
+        if !open {
+            return;
+        }
+        let Some(host) = host() else {
+            fail(format_args!("no host for a list's allocator"));
+        };
+        match allocs::open(&host.device) {
+            Ok(taken) => {
+                // SAFETY: the list is closed and not executing; no other list is open on the allocator.
+                if let Err(e) = unsafe { self.list.Reset(taken.allocator(), None) } {
+                    fail(format_args!("{}", reset_error("list", &e)));
+                }
+                *loan = Some(taken);
+                self.open.store(true, Ordering::Release);
+            }
+            Err(e) => fail(format_args!("{}", reset_error("allocator", &e))),
+        }
+    }
+
+    /// With a shared allocator: the list just closed; the next list to open
+    /// may record behind it in the same allocator.
+    fn shared_closed(&self) {
+        if self.open.swap(false, Ordering::AcqRel)
+            && let Some(held) = self.loan.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        {
+            allocs::closed(held);
+        }
+    }
+
+    /// [`HostList::reset`]; `open`: see [`HostList::reset_idle`].
+    fn reset_to(&self, open: bool) {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
@@ -10124,17 +10707,33 @@ impl HostList {
             // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew
             // here, where it holds nothing that runs; memory stack by
             // skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0.)
-            let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
-            let (allocator, made) = &mut *allocator;
-            let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
-            // SAFETY: the list is not executing; a fresh allocator is new
-            // and empty.
-            if !fresh && let Err(e) = unsafe { allocator.Reset() } {
-                fail(format_args!("{}", reset_error("allocator", &e)));
-            }
-            // SAFETY: the list is not executing and its allocator is ready.
-            if let Err(e) = unsafe { self.list.Reset(&*allocator, None) } {
-                fail(format_args!("{}", reset_error("list", &e)));
+            let mut own = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+            match own.as_mut() {
+                Some((allocator, made)) => {
+                    let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
+                    // SAFETY: the list is not executing; a fresh allocator is new
+                    // and empty.
+                    if !fresh && let Err(e) = unsafe { allocator.Reset() } {
+                        fail(format_args!("{}", reset_error("allocator", &e)));
+                    }
+                    // SAFETY: the list is not executing and its allocator is ready.
+                    if let Err(e) = unsafe { self.list.Reset(&*allocator, None) } {
+                        fail(format_args!("{}", reset_error("list", &e)));
+                    }
+                }
+                // A shared one ([`allocs`]): the last recording's goes, and
+                // with `open` the next one's is taken.
+                None => {
+                    drop(own);
+                    self.reopen(open);
+                    if !open {
+                        // Closed, with no timestamp begun: the reset that opens it begins one.
+                        self.meter.store(u32::MAX, Ordering::Relaxed);
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+                        return;
+                    }
+                }
             }
         }
         // The list is open and empty. One left open was begun when it was reset
@@ -11382,6 +11981,34 @@ impl HostList {
         // `COPY_SOURCE`.
         unsafe { self.list.ResourceBarrier(&barriers) };
         self.deferred().retired_uavs.extend(between);
+    }
+
+    /// Before the list closes: the buffers of placed constants
+    /// ([`HostList::place_constant`]) go back to the common state and to the
+    /// buffers the list gives the stock at its reset ([`place::placed_pooled`]).
+    /// A list run again without a reset finds them common at its start, as
+    /// its first run did.
+    fn placed_common(&self) {
+        if !place::placed_pooled() {
+            return;
+        }
+        let placed: Vec<(ID3D12Resource, u64)> = {
+            let mut deferred = self.deferred();
+            let mut placed = std::mem::take(&mut deferred.placed_full);
+            placed.extend(deferred.placed_cbv.take().map(|(buffer, cap, _)| (buffer, cap)));
+            placed
+        };
+        if placed.is_empty() {
+            return;
+        }
+        let barriers: Vec<D3D12_RESOURCE_BARRIER> = placed
+            .iter()
+            .map(|(b, _)| transition(b, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COMMON))
+            .collect();
+        // SAFETY: an open list and live buffers this recording left in
+        // `GENERIC_READ` (every placing ends with that transition).
+        unsafe { self.list.ResourceBarrier(&barriers) };
+        self.deferred().retired_uavs.extend(placed);
     }
 
     /// Before the list closes: the scratch buffers of the batched clamps go
@@ -14371,6 +14998,16 @@ impl Meter {
                     );
                 }
             }
+            sweep_parts_line();
+            tracing::info!("memory in blocks of 64 MiB by pool: {}", crate::pool::census_line());
+            tracing::info!("{}", spare_steps_line());
+            if let Some(line) = allocs::line() {
+                tracing::info!("{line}");
+            }
+            if let Some(line) = crate::descriptor::host::released_line() {
+                tracing::info!("{line}");
+            }
+            wait_sites_line();
             if crate::resource::held_only() {
                 let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
                 let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));

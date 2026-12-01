@@ -487,8 +487,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
-        host.reset();
+        // goes, its allocators stay (with shared allocators it holds none
+        // while it waits: `HostList::reset_idle`).
+        host.reset_idle();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
@@ -552,6 +553,8 @@ fn cut(this: This, wait: ValueWait) {
         return;
     };
     current.close();
+    // (One from the pool may be closed, with shared allocators: recorded into at once here.)
+    fresh.ensure_open();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::info!(parts = list.earlier.len() + 2, "a list is cut at a wait for a memory value");
@@ -618,6 +621,13 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                     });
                 }
             }
+            continue;
+        }
+        // Submitted again without a reset, with shared allocators: its host
+        // list came from the pool and holds no recording. It runs as nothing,
+        // as an empty one does, and stays the list's for its next reset.
+        // SAFETY: one of our lists, closed and submitted: nothing records into it.
+        if unsafe { (*this.cast::<List>()).host.as_ref() }.is_some_and(|host| host.idle()) {
             continue;
         }
         let spare = if lazy() {
@@ -697,6 +707,13 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         }
         if let Some(i) = taken.iter().position(|(t, _)| *t == this) {
             order.push(i);
+            continue;
+        }
+        // Submitted again without a reset, with shared allocators: its host
+        // list came from the pool and holds no recording. It runs as nothing,
+        // as an empty one does, and stays the list's for its next reset.
+        // SAFETY: one of our lists, closed and submitted: nothing records into it.
+        if unsafe { (*this.cast::<List>()).host.as_ref() }.is_some_and(|host| host.idle()) {
             continue;
         }
         let spare = if lazy() {
@@ -3806,6 +3823,7 @@ fn value_written(this: This, address: u64, value: u64) {
             return;
         };
         current.close();
+        fresh.ensure_open();
         if let Some(done) = list.host.replace(fresh) {
             // The part so far keeps its waits; nothing stands before the
             // next one but this part itself.

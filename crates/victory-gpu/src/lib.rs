@@ -170,6 +170,8 @@ mod facewatch;
 mod watch;
 #[cfg(windows)]
 mod texback;
+/// Calls counted by where they come from.
+mod whence;
 
 #[cfg(windows)]
 pub use host::on_failure;

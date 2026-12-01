@@ -897,3 +897,129 @@ fn memory_bench_reclaims_and_regrows_with_correct_bytes() {
         println!("reclaim/regrow round {round}: copied bytes match; idle lists and peak fetch capacity reclaimed");
     }
 }
+
+/// What a host list costs the PC's memory: a thousand of the layer's own
+/// (`Host::new_list`), a thousand bare pairs of a command allocator and a
+/// list, what a recording adds to a pair, and what comes back when they go.
+/// The game holds about 2,100 host lists (2026-12-01: 2,062 alive in the
+/// first room, 204 of the title's lists given a new one a frame) and about
+/// 15.8 GB of the process's private memory had no name; "private bytes grew
+/// 6,910 MB while lists were made" counts what other threads made meanwhile.
+#[test]
+#[ignore = "on the card; a process of its own: cargo test -p victory-gpu --lib memory_bench_what_a_host_list_costs -- --ignored --nocapture"]
+fn memory_bench_what_a_host_list_costs() {
+    const N: usize = 1000;
+    const RECORDED: usize = 200;
+    let Some(host) = host() else {
+        eprintln!("no host GPU: nothing measured");
+        return;
+    };
+    let mb = |a: (u64, u64), b: (u64, u64)| {
+        ((b.1 as f64 - a.1 as f64) / MB as f64, (b.0 as f64 - a.0 as f64) / MB as f64)
+    };
+    let said = |what: &str, n: usize, d: (f64, f64)| {
+        println!(
+            "{what}: private {:+.1} MB ({:+.3} MB each), in memory {:+.1} MB ({:+.3} MB each)",
+            d.0,
+            d.0 / n as f64,
+            d.1,
+            d.1 / n as f64
+        );
+    };
+    let start = process_memory();
+    let lists: Vec<HostList> = (0..N).filter_map(|_| host.new_list().ok()).collect();
+    let made = process_memory();
+    said(&format!("{} host lists of the layer made", lists.len()), lists.len().max(1), mb(start, made));
+    // SAFETY: plain object creation and recording into lists of ours that nothing runs.
+    let bare: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> = (0..N)
+        .filter_map(|_| unsafe {
+            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+            let list: ID3D12GraphicsCommandList =
+                host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).ok()?;
+            Some((allocator, list))
+        })
+        .collect();
+    let bare_made = process_memory();
+    said(&format!("{} bare pairs of an allocator and a list made", bare.len()), bare.len().max(1), mb(made, bare_made));
+    // A recording: 2,000 small commands into each of the first pairs.
+    for (_, list) in bare.iter().take(RECORDED) {
+        for i in 0..2000 {
+            // SAFETY: a list of ours, open.
+            unsafe {
+                list.RSSetViewports(&[D3D12_VIEWPORT { Width: 16.0 + i as f32, Height: 16.0, MaxDepth: 1.0, ..Default::default() }]);
+            }
+        }
+    }
+    let recorded = process_memory();
+    said("2,000 viewport commands recorded into each of 200 of them", RECORDED, mb(bare_made, recorded));
+    for (_, list) in &bare {
+        // SAFETY: as above.
+        let _ = unsafe { list.Close() };
+    }
+    let closed = process_memory();
+    said("all closed", bare.len().max(1), mb(recorded, closed));
+    for (allocator, list) in bare.iter().take(RECORDED) {
+        // SAFETY: closed lists that were never submitted.
+        unsafe {
+            let _ = allocator.Reset();
+            let _ = list.Reset(allocator, None);
+            let _ = list.Close();
+        }
+    }
+    let reset = process_memory();
+    said("the 200 recorded ones reset", RECORDED, mb(closed, reset));
+    let n = bare.len().max(1);
+    drop(bare);
+    let bare_gone = process_memory();
+    said("the bare pairs released", n, mb(reset, bare_gone));
+    let n = lists.len().max(1);
+    drop(lists);
+    quiesce();
+    let gone = process_memory();
+    said("the layer's lists released", n, mb(bare_gone, gone));
+    said("from the start to the end", 1, mb(start, gone));
+    // Which half holds it: allocators alone, and lists alone (made closed, with no allocator).
+    let before = process_memory();
+    // SAFETY: plain object creation.
+    let allocators: Vec<ID3D12CommandAllocator> =
+        (0..N).filter_map(|_| unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok() }).collect();
+    let after = process_memory();
+    said(&format!("{} allocators alone made", allocators.len()), allocators.len().max(1), mb(before, after));
+    if let Ok(device4) = host.device.cast::<ID3D12Device4>() {
+        let before = process_memory();
+        // SAFETY: plain object creation.
+        let closed: Vec<ID3D12GraphicsCommandList> = (0..N)
+            .filter_map(|_| unsafe {
+                device4.CreateCommandList1(0, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_FLAG_NONE).ok()
+            })
+            .collect();
+        let after = process_memory();
+        said(&format!("{} lists alone made (closed, no allocator)", closed.len()), closed.len().max(1), mb(before, after));
+        // Each recorded into in turn through ONE allocator, then closed: what a list keeps of a recording.
+        if let Some(allocator) = allocators.first() {
+            let before = process_memory();
+            for list in closed.iter().take(RECORDED) {
+                // SAFETY: closed lists of ours and an allocator no open list uses.
+                unsafe {
+                    let _ = list.Reset(allocator, None);
+                    for i in 0..2000 {
+                        list.RSSetViewports(&[D3D12_VIEWPORT { Width: 16.0 + i as f32, Height: 16.0, MaxDepth: 1.0, ..Default::default() }]);
+                    }
+                    let _ = list.Close();
+                }
+            }
+            let after = process_memory();
+            said("200 of them recorded into (2,000 commands each) through one allocator", RECORDED, mb(before, after));
+        }
+        let before = process_memory();
+        let n = closed.len().max(1);
+        drop(closed);
+        let after = process_memory();
+        said("the lists alone released", n, mb(before, after));
+    }
+    let before = process_memory();
+    let n = allocators.len().max(1);
+    drop(allocators);
+    let after = process_memory();
+    said("the allocators alone released", n, mb(before, after));
+}

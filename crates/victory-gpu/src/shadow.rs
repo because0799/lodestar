@@ -1007,6 +1007,24 @@ static WINDOW_ROOM_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// of the card's budget is left. Most of the windows on the card can sit
 /// idle for a long time while every window made after them is read over the
 /// bus. One idle this long gives its room back to the next window made.
+/// `VICTORY_WINDOWS_IDLE_MS`: how long a window of title memory nothing
+/// names stays before [`let_go_idle`] lets its copy go, whatever the PC's
+/// free memory says (unset: [`crate::host::ram_idle_ms`], ten seconds under
+/// its line and five minutes above). For trials: both device losses of
+/// 2026-12-01 (the card standing in the culling of pre-skinned meshlets, in
+/// the first frames after the cut into the first room) began 0.2 and 1.4 s
+/// after a sweep let 46 and 12 windows go.
+fn windows_idle_said() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("VICTORY_WINDOWS_IDLE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        if let Some(ms) = ms {
+            tracing::info!(ms, "idle windows of title memory are let go after this long (VICTORY_WINDOWS_IDLE_MS)");
+        }
+        ms
+    })
+}
+
 fn card_windows_idle_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
@@ -4965,7 +4983,7 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let idle_ms = windows_idle_said().unwrap_or_else(|| crate::host::ram_idle_ms(crate::host::available_physical_ram()));
         let card_ms = card_windows_idle_ms();
         let idle: Vec<(u64, u64)> = map
             .iter()

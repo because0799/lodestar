@@ -320,6 +320,65 @@ fn texture_address(texture: &ID3D12Resource, desc: &D3D12_RESOURCE_DESC) -> Opti
     }
 }
 
+/// What the book holds alive now, by kind, for the memory line: the kinds
+/// that hold the most, with how many objects and their bytes (a kind is an
+/// entry's text with its numbers taken out, so "title buffer 0x1+0x2" and
+/// "title buffer 0x3+0x4" are one kind). `None` without the book.
+///
+/// The memory map tells regions by size and protection and not whose they
+/// are: on 2026-12-01 the process had 174 write-combined regions of 32 and
+/// 64 MiB (8.3 GB) and nothing said which buffers of ours they were.
+pub(crate) fn census_line() -> Option<String> {
+    if !on() {
+        return None;
+    }
+    let mut kinds: HashMap<String, (u64, u64, u64)> = HashMap::new();
+    let (objects, bytes) = with(|b| {
+        for e in b.live.values() {
+            let k = kinds.entry(kind_of(&e.what)).or_default();
+            k.0 += 1;
+            k.1 += e.size;
+            k.2 = k.2.max(e.size);
+        }
+        (b.live.len(), b.live.values().map(|e| e.size).sum::<u64>())
+    });
+    let mut kinds: Vec<(String, (u64, u64, u64))> = kinds.into_iter().collect();
+    kinds.sort_unstable_by(|a, b| b.1.1.cmp(&a.1.1));
+    let mut text = format!(
+        "memory, host objects in the book by kind (VICTORY_D3D12_DRED or VICTORY_SLOT_CHECK keeps the book): {objects} alive, \
+         {} MB; the kinds that hold most:",
+        bytes >> 20
+    );
+    for (kind, (n, bytes, largest)) in kinds.iter().take(40) {
+        if *bytes < 8 << 20 {
+            break;
+        }
+        text.push_str(&format!("\n    {:7} MB in {n} (the largest {} KiB): {kind}", bytes >> 20, largest >> 10));
+    }
+    Some(text)
+}
+
+/// An entry's text with its numbers taken out ([`census_line`]).
+fn kind_of(what: &str) -> String {
+    let mut kind = String::with_capacity(what.len().min(96));
+    let mut chars = what.chars().peekable();
+    while let Some(c) = chars.next() {
+        if kind.len() >= 96 {
+            break;
+        }
+        if c.is_ascii_digit() {
+            // A number, decimal or after "0x": one mark for all of it.
+            while chars.peek().is_some_and(|n| n.is_ascii_hexdigit() || *n == 'x') {
+                chars.next();
+            }
+            kind.push('#');
+        } else {
+            kind.push(c);
+        }
+    }
+    kind
+}
+
 /// `resource` was made; `what` it is (a name given later replaces it).
 pub(crate) fn made(resource: &ID3D12Resource, what: impl FnOnce() -> String) {
     if !on() {

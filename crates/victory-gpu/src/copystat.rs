@@ -509,6 +509,254 @@ fn big_blocks() -> String {
     if text.is_empty() { "none".into() } else { text.join(", ") }
 }
 
+/// Our own blocks of 64 KiB to 1 MiB by where they are made
+/// (`VICTORY_HEAP_SITES=1`, diagnostics builds; off by default).
+///
+/// [`OWN`] says how much the layer's heap holds in blocks of a size, not
+/// whose they are. In the re-based tree the blocks of this size grew for as
+/// long as a run went (386 to 1,007 MB in two minutes standing in the first
+/// room, 329 to 1,875 MB at the street, 2026-12-01) where the older tree
+/// held 250 MB, and nothing named the maker. With the switch every such
+/// block is counted under the code addresses that asked for it (the stack
+/// above the allocator, as the system captures it), and the memory line's
+/// rounds list the sites that hold the most. The addresses are printed as
+/// `+0x<offset in the program>`; `tools\lodestar\symrva.py <exe> --text <log>` names
+/// them from the PDB.
+///
+/// It runs inside the allocator: no allocation, no lock, no log line; fixed
+/// tables of atomics. A block made before the switch was read, and one that
+/// finds no place in the tables, is not counted ([`LOST`]).
+///
+/// `VICTORY_HEAP_SITES=all`: the whole of our heap by site. Blocks of
+/// [`sites::SAMPLE`] bytes and more are all counted; of the smaller ones a
+/// thread's every `SAMPLE` bytes allocated count one block, which stands for
+/// `SAMPLE` bytes while it lives (a block of `n` bytes is taken with the
+/// chance `n / SAMPLE`, so the sums are right on average: 1.5 GB of small
+/// blocks are some 24,000 taken). Every release then looks for its block
+/// among those taken: dearer than the first form, for a run that asks who
+/// holds the heap and not how fast it is.
+#[allow(dead_code)]
+mod sites {
+    use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+    const SITES: usize = 2048;
+    const FRAMES: usize = 10;
+    /// With `VICTORY_HEAP_SITES=all`: blocks from this size on are all
+    /// counted, and of the smaller ones one for as many bytes allocated.
+    pub(super) const SAMPLE: usize = 64 << 10;
+    /// Places for blocks alive; a block is looked for in [`REACH`] of them.
+    const SLOTS: usize = 1 << 17;
+    const REACH: usize = 24;
+    /// 0: the switch not read yet (nothing counted), 1: off, 2: on for the
+    /// blocks of 64 KiB to 1 MiB, 3: on for all (the smaller ones sampled).
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    static HASH: [AtomicU32; SITES] = [const { AtomicU32::new(0) }; SITES];
+    static BYTES: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
+    static BLOCKS: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
+    static MADE: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
+    static TRACE: [[AtomicUsize; FRAMES]; SITES] = [const { [const { AtomicUsize::new(0) }; FRAMES] }; SITES];
+    static AT: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+    static OF: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
+    /// The bytes each block stands for (its own, or [`SAMPLE`] for a smaller one).
+    static WEIGHT: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+
+    thread_local! {
+        /// Bytes this thread allocated in blocks under [`SAMPLE`] since it last took one.
+        static SINCE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    /// Blocks not counted: no site left for them, no place left for them.
+    static LOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    #[cfg(windows)]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn RtlCaptureStackBackTrace(skip: u32, capture: u32, trace: *mut *mut std::ffi::c_void, hash: *mut u32) -> u16;
+        fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+    }
+
+    /// Reads the switch, once; to be called outside the allocator (it
+    /// allocates).
+    pub(super) fn init() {
+        if STATE.load(Relaxed) == 0 {
+            let state = match std::env::var("VICTORY_HEAP_SITES").ok().as_deref().map(str::trim) {
+                Some("1") => 2,
+                Some("all") => 3,
+                _ => 1,
+            };
+            STATE.store(state, Relaxed);
+        }
+    }
+
+    /// The bytes a block of `size` bytes made now is counted for; none: not counted.
+    fn weight(size: usize) -> Option<u64> {
+        match STATE.load(Relaxed) {
+            2 => (0x1_0000..0x10_0000).contains(&size).then_some(size as u64),
+            3 if size >= SAMPLE => Some(size as u64),
+            3 => SINCE
+                .try_with(|since| {
+                    let now = since.get() + size;
+                    if now >= SAMPLE {
+                        since.set(now - SAMPLE);
+                        true
+                    } else {
+                        since.set(now);
+                        false
+                    }
+                })
+                .unwrap_or(false)
+                .then_some(SAMPLE as u64),
+            _ => None,
+        }
+    }
+
+    /// Whether a block of `size` bytes that goes may be among those counted.
+    fn looked_for(size: usize) -> bool {
+        match STATE.load(Relaxed) {
+            2 => (0x1_0000..0x10_0000).contains(&size),
+            3 => true,
+            _ => false,
+        }
+    }
+
+    /// The first of a block's places.
+    fn place(at: usize) -> usize {
+        (at >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 47 & (SLOTS - 1)
+    }
+
+    /// A block of `size` bytes was made at `at`.
+    #[cfg(windows)]
+    pub(super) fn made(at: *mut u8, size: usize) {
+        let Some(weight) = weight(size) else {
+            return;
+        };
+        let mut frames = [std::ptr::null_mut(); FRAMES];
+        let mut hash = 0u32;
+        // SAFETY: room for `FRAMES` addresses and one word; the system walks this thread's stack.
+        let n = unsafe { RtlCaptureStackBackTrace(2, FRAMES as u32, frames.as_mut_ptr(), &mut hash) } as usize;
+        let hash = hash.max(1);
+        let mut i = hash as usize % SITES;
+        let mut site = None;
+        for _ in 0..SITES {
+            let known = HASH[i].load(Relaxed);
+            if known == hash {
+                site = Some(i);
+                break;
+            }
+            if known == 0 {
+                match HASH[i].compare_exchange(0, hash, Relaxed, Relaxed) {
+                    Ok(_) => {
+                        for (k, frame) in frames.iter().take(n).enumerate() {
+                            TRACE[i][k].store(*frame as usize, Relaxed);
+                        }
+                        site = Some(i);
+                        break;
+                    }
+                    Err(theirs) if theirs == hash => {
+                        site = Some(i);
+                        break;
+                    }
+                    Err(_) => {}
+                }
+            }
+            i = (i + 1) % SITES;
+        }
+        let Some(site) = site else {
+            LOST[0].fetch_add(1, Relaxed);
+            return;
+        };
+        let first = place(at as usize);
+        for k in 0..REACH {
+            let slot = (first + k) & (SLOTS - 1);
+            if AT[slot].compare_exchange(0, at as usize, Relaxed, Relaxed).is_ok() {
+                OF[slot].store(site as u32, Relaxed);
+                WEIGHT[slot].store(weight, Relaxed);
+                BYTES[site].fetch_add(weight, Relaxed);
+                BLOCKS[site].fetch_add(1, Relaxed);
+                MADE[site].fetch_add(1, Relaxed);
+                return;
+            }
+        }
+        LOST[1].fetch_add(1, Relaxed);
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn made(_at: *mut u8, _size: usize) {}
+
+    /// The block of `size` bytes at `at` goes.
+    pub(super) fn gone(at: *mut u8, size: usize) {
+        if !looked_for(size) {
+            return;
+        }
+        let first = place(at as usize);
+        for k in 0..REACH {
+            let slot = (first + k) & (SLOTS - 1);
+            if AT[slot].load(Relaxed) == at as usize {
+                // (Its site first: the place is free for another block from the next line on.)
+                let site = OF[slot].load(Relaxed) as usize;
+                let weight = WEIGHT[slot].load(Relaxed);
+                AT[slot].store(0, Relaxed);
+                BYTES[site].fetch_sub(weight, Relaxed);
+                BLOCKS[site].fetch_sub(1, Relaxed);
+                return;
+            }
+        }
+    }
+
+    /// The sites that hold the most now, for the memory line; `None` with
+    /// the switch off.
+    pub(super) fn line() -> Option<String> {
+        let state = STATE.load(Relaxed);
+        if state < 2 {
+            return None;
+        }
+        #[cfg(windows)]
+        // SAFETY: the program's own module handle (its base address).
+        let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+        #[cfg(not(windows))]
+        let base = 0usize;
+        let mut sites: Vec<(u64, usize)> =
+            (0..SITES).filter(|&i| HASH[i].load(Relaxed) != 0).map(|i| (BYTES[i].load(Relaxed), i)).collect();
+        let known = sites.len();
+        sites.sort_unstable_by(|a, b| b.cmp(a));
+        let all: u64 = sites.iter().map(|s| s.0).sum();
+        let what = if state == 3 {
+            "memory, our heap by where its blocks are made (VICTORY_HEAP_SITES=all; blocks under 64 KiB sampled, one for 64 KiB allocated)"
+        } else {
+            "memory, our blocks of 64 KiB to 1 MiB by where they are made (VICTORY_HEAP_SITES=1)"
+        };
+        let mut text = format!(
+            "{what}: {} MB alive in blocks counted, {known} sites, {} blocks without a site and {} without a place not \
+             counted; the sites that hold most:",
+            all >> 20,
+            LOST[0].load(Relaxed),
+            LOST[1].load(Relaxed)
+        );
+        for &(bytes, i) in sites.iter().take(if state == 3 { 40 } else { 14 }) {
+            if bytes < 1 << 20 {
+                break;
+            }
+            text.push_str(&format!(
+                "\n    {:6.1} MB in {} blocks ({} made so far):",
+                bytes as f64 / (1 << 20) as f64,
+                BLOCKS[i].load(Relaxed),
+                MADE[i].load(Relaxed)
+            ));
+            for frame in &TRACE[i] {
+                let at = frame.load(Relaxed);
+                if at == 0 {
+                    break;
+                }
+                if at >= base && at - base < 0x1000_0000 {
+                    text.push_str(&format!(" +{:#x}", at - base));
+                } else {
+                    text.push_str(&format!(" {at:#x}"));
+                }
+            }
+        }
+        Some(text)
+    }
+}
+
 /// The system's allocator with every block counted in [`OWN`] (two atomic
 /// additions per allocation and per release: diagnostics builds only).
 #[allow(dead_code)]
@@ -523,6 +771,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
+            sites::made(at, layout.size());
         }
         at
     }
@@ -533,6 +782,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
+            sites::made(at, layout.size());
         }
         at
     }
@@ -540,11 +790,14 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
         own(layout.size(), false);
         big(at, layout.size(), false);
+        sites::gone(at, layout.size());
         // SAFETY: the caller's contract, passed on.
         unsafe { std::alloc::System.dealloc(at, layout) };
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        // (Before the move: the block's old address is free for another thread after it.)
+        sites::gone(at, layout.size());
         // SAFETY: the caller's contract, passed on.
         let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
         if !moved.is_null() {
@@ -552,6 +805,9 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
             own(size, true);
             big(at, layout.size(), false);
             big(moved, size, true);
+            sites::made(moved, size);
+        } else {
+            sites::made(at, layout.size());
         }
         moved
     }
@@ -1282,6 +1538,13 @@ fn log_memory() {
         mb(kept[6]),
         big_blocks(),
     );
+    sites::init();
+    if let Some(line) = sites::line() {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = crate::book::census_line() {
+        tracing::info!("{line}");
+    }
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists
     // the title made and never used.
