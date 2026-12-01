@@ -215,6 +215,7 @@ pub fn upscale(up: &Upscale) -> bool {
     let (colour_at, output_at) = (colour as usize, output as usize);
     crate::list::external(
         up.list,
+        Some(crate::crumbs::UPSCALE),
         Box::new(move |host_list| {
             let (colour, output) = (colour_at as *const crate::object::Object, output_at as *const crate::object::Object);
             let Some(host) = crate::host::host() else { return false };

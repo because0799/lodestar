@@ -211,28 +211,39 @@ pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList) -> bool + Send
 
 /// Runs `work` at this place of title list `this`: now, or, with
 /// `VICTORY_THIN=1`, when the list's calls are translated (in their order).
+/// `crumb` is which of [`crate::crumbs::OURS`] the work is, or none for work
+/// that gets no crumb (a clear): the same way goes to Streamline, to the
+/// PC upscaling and to clears, so only the caller knows which it is.
 /// False if the list records nowhere.
 #[cfg(windows)]
-pub(crate) fn external(this: This, work: External) -> bool {
+pub(crate) fn external(this: This, crumb: Option<u32>, work: External) -> bool {
     if this.is_null() {
         return false;
     }
-    let work = match thin::put_external(this, work) {
+    let work = match thin::put_external(this, crumb, work) {
         Ok(()) => return true,
         Err(work) => work,
     };
     if host_list(this).is_none() {
         return false;
     }
-    run_external(this, work);
+    run_external(this, crumb, work);
     true
 }
 
 /// [`external`]'s work on the list that records `this`'s calls.
 #[cfg(windows)]
-fn run_external(this: This, work: External) {
+fn run_external(this: This, crumb: Option<u32>, work: External) {
     with_state(this, |host, state| {
-        if work(host) {
+        // (Dispatches recorded by other code than ours: one operation.)
+        if let Some(which) = crumb {
+            host.crumbs.op(crate::crumbs::Kind::Ours, 0, which, 0);
+        }
+        let worked = work(host);
+        if crumb.is_some() {
+            host.crumbs.after();
+        }
+        if worked {
             state.replay(host);
         }
     });
@@ -2113,8 +2124,10 @@ fn clear_uav(
         } else {
             Vec::new()
         };
+        // (Clears have no crumbs, as everywhere else.)
         external(
             this,
+            None,
             Box::new(move |list| clear_uav_on_host(list, resource as This, desc, values, &rects)),
         );
     }

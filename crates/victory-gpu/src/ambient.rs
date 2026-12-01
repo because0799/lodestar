@@ -1127,6 +1127,7 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
     }) else { return false };
     let words = [level.to_bits(), desc.Width as u32, desc.Height];
     let l = &list.list;
+    list.crumbs.op(crate::crumbs::Kind::Ours, 0, crate::crumbs::AMBIENT, 0);
     // SAFETY: the title just wrote this UAV; its heap remains set and its
     // lifetime is held by the title's dispatch. No depth descriptor is bound.
     unsafe {
@@ -1138,6 +1139,7 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
         l.Dispatch((desc.Width as u32).div_ceil(8), desc.Height.div_ceil(8), 1);
         uav_barrier(l);
     }
+    list.crumbs.after();
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::info!(level, "neutral probe replacement recorded (VICTORY_PROBE_NEUTRAL)"));
     true
@@ -1321,6 +1323,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
         *to = v.to_bits();
     }
     let l = &list.list;
+    list.crumbs.op(crate::crumbs::Kind::Ours, 0, crate::crumbs::AMBIENT, 0);
     // SAFETY: an open list with the heap of the view set; the title's program
     // has just written the image through this view, so its texture is in the
     // state the view needs; the pass reads no depth (the table is given the
@@ -1337,6 +1340,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
         l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
         uav_barrier(l);
     }
+    list.crumbs.after();
     true
 }
 
@@ -1451,6 +1455,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         }
     }
     let l = &list.list;
+    list.crumbs.op(crate::crumbs::Kind::Ours, 0, crate::crumbs::AMBIENT, 0);
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
@@ -1494,6 +1499,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
         }
     }
+    list.crumbs.after();
     true
 }
 

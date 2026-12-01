@@ -1000,15 +1000,41 @@ pub(crate) fn removal_context() -> String {
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed.
 pub(crate) fn log_removal_context() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
-        return;
+    // 0: nobody has; 1: a thread is saying it; 2: said.
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    thread_local! {
+        static SAYING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
-    tracing::error!("when the host device went: {}", removal_context());
-    if dred_any() {
-        let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
-        tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
+    match SAID.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {}
+        // Who comes second waits until it is said: `fail` ends the process
+        // behind this, and several threads find the removal at once. Not
+        // for ever: the one who says it may wait for a lock this thread
+        // holds; and not at all if this thread is the one (what is said
+        // may itself find the device gone).
+        Err(1) if !SAYING.get() => {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while SAID.load(Ordering::Acquire) == 1 && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            return;
+        }
+        Err(_) => return,
     }
+    SAYING.set(true);
+    // (`VICTORY_CRUMBS`: in every build, whatever else is on.)
+    if let Some(crumbs) = crate::crumbs::report() {
+        tracing::error!("{crumbs}");
+    }
+    if trail_on() || dred_any() {
+        tracing::error!("when the host device went: {}", removal_context());
+        if dred_any() {
+            let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
+            tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
+        }
+    }
+    SAYING.set(false);
+    SAID.store(2, Ordering::Release);
 }
 
 /// Time spent in submissions since the last frame-rate line, in
@@ -1912,6 +1938,8 @@ pub(crate) struct HostList {
     rests: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
+    /// Where the card was when it stopped (`VICTORY_CRUMBS`).
+    pub(crate) crumbs: crate::crumbs::List,
     /// The pair of timestamps its run is timed with since its last reset
     /// (`crate::cardmeter`), or none.
     meter: AtomicU32,
@@ -4541,6 +4569,9 @@ struct Handoff {
     heaps: crate::descriptor::SyncedHeaps,
     /// The slots its steps on the card fill ([`off_line`]).
     slots: Option<card_steps::Slots>,
+    /// What the recordings of its runs were (`crate::crumbs`), said when
+    /// they are handed to the card.
+    crumbs: Vec<crate::crumbs::Recorded>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -6772,6 +6803,7 @@ impl Host {
             }
             // The list is open and empty: its run is timed from here.
             let meter = crate::cardmeter::begin(&list, crate::cardmeter::Kind::Lists).raw();
+            let crumbs = crate::crumbs::List::of(&self.device, &list);
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
                 list,
@@ -6803,6 +6835,7 @@ impl Host {
                 mesh_bound: std::sync::atomic::AtomicBool::new(false),
                 rests: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
+                crumbs,
                 meter: AtomicU32::new(meter),
                 pipeline_meter: AtomicU32::new(u32::MAX),
                 #[cfg(feature = "diagnostics")]
@@ -7066,6 +7099,7 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Sync);
+                    let crumbs = crate::crumbs::List::brief(Some(&self.device), list);
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
                     }
@@ -7086,8 +7120,10 @@ impl Host {
                                 }
                             }
                         }
+                        crumbs.op(crate::crumbs::Kind::Ours, 0, crate::crumbs::CARD_SEND, dirty.len() as u32);
                         own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)),
                             upload_slot.as_ref().and_then(upq::Slot::bounce));
+                        crumbs.after();
                     }
                     for (shadow, ranges) in &dirty {
                         let Some((staging, before, _)) = shadow.card_sides() else {
@@ -7180,7 +7216,10 @@ impl Host {
                                     out = out.add(1);
                                 }
                             }
+                            // (The batch's dispatches as one operation.)
+                            crumbs.op(crate::crumbs::Kind::Ours, 0, crate::crumbs::CARD_PASS, total_pieces);
                             let dispatches = card_batch_pass(list, runs[0].skew, size as u32, first_job, total_pieces, 0);
+                            crumbs.after();
                             CARD_PASSES[0].fetch_add(dispatches, Ordering::Relaxed);
                         } else {
                             if bound_batch != Some(false) {
@@ -7193,17 +7232,24 @@ impl Host {
                             list.SetComputeRootUnorderedAccessView(2, before_gpu);
                             CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                             for run in runs {
+                                crumbs.op(crate::crumbs::Kind::Ours, 0, crate::crumbs::CARD_PASS, run.pieces);
                                 card_pass(list, &run, size as u32, 0, 0);
+                                crumbs.after();
                             }
                         }
                     }
                     crate::cardmeter::end(list, timed);
+                    crumbs.closing();
                     list.Close()?;
                     if let Some(own) = &own {
                         own.copied();
                     }
+                    let closed: ID3D12CommandList = list.cast()?;
                     before_send(&self.queue);
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    // (Noted as the card gets it: ahead of the submission's
+                    // lists, between submissions.)
+                    crate::crumbs::sent(crumbs.recorded(), 0);
+                    self.queue.ExecuteCommandLists(&[Some(closed)]);
                     Ok(())
                 })()
             };
@@ -7331,6 +7377,7 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Check);
+                    let crumbs = crate::crumbs::List::brief(None, list);
                     // What the submission's shaders wrote, first.
                     crate::barstat::rb(list, &[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -7411,8 +7458,11 @@ impl Host {
                                         out = out.add(1);
                                     }
                                 }
+                                // (The batch's dispatches as one operation.)
+                                crumbs.op(crate::crumbs::Kind::Ours, 0, crate::crumbs::CARD_COMPARE, total_pieces);
                                 let dispatches =
                                     card_batch_pass(list, key.skew, key.size, first_job, total_pieces, key.mode);
+                                crumbs.after();
                                 CARD_PASSES[2].fetch_add(dispatches, Ordering::Relaxed);
                             } else {
                                 if bound_batch != Some(false) {
@@ -7429,7 +7479,9 @@ impl Host {
                                 }
                                 for idx in indices {
                                     let r = &plan.ranges[idx];
+                                    crumbs.op(crate::crumbs::Kind::Ours, 0, crate::crumbs::CARD_COMPARE, r.span.pieces);
                                     card_pass(list, &r.span, key.size, r.at, key.mode);
+                                    crumbs.after();
                                     CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                                 }
                             }
@@ -7452,13 +7504,19 @@ impl Host {
                             // (`lazy`'s keep what they find: a piece left out
                             // keeps its old hashes, one compared takes new ones.)
                             let mode = if r.lazy || flown && !r.picked { 2 } else { 1 };
+                            crumbs.op(crate::crumbs::Kind::Ours, 0, crate::crumbs::CARD_COMPARE, r.span.pieces);
                             card_pass(list, &r.span, size as u32, r.at, mode);
+                            crumbs.after();
                             CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     crate::cardmeter::end(list, timed);
+                    crumbs.closing();
                     list.Close()?;
-                    list.cast()
+                    let closed: ID3D12CommandList = list.cast()?;
+                    // (Said when it is handed over, behind the submission's lists.)
+                    crate::crumbs::keep(closed.as_raw() as usize, crumbs.recorded());
+                    Ok(closed)
                 })()
             };
             match recorded {
@@ -8303,6 +8361,8 @@ impl Host {
     pub(crate) fn execute_unwaited(&self, list: &HostList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // One sender at a time, as for every other submission to this queue.
         let _order = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // (Not noted to the crumbs on purpose: a probe's list of SDK calls,
+        // which the report could only name as one of the card's copies'.)
         // SAFETY: a closed list on our queue; the caller keeps it and what it names alive until `value`.
         unsafe {
             self.queue.ExecuteCommandLists(&[Some(list.list.cast()?)]);
@@ -8472,7 +8532,10 @@ impl Host {
             SEND_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         let card = h.take.take().and_then(|take| self.card_record(take, None, h.flown));
+        // (The compare recorded here runs behind the submission's own lists.)
+        let mut compare_crumbs = crate::crumbs::Recorded::default();
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
+            compare_crumbs = crate::crumbs::kept(check.as_raw() as usize);
             h.lists.push(Some(check));
         }
         // The plan goes with its flight before the card can reach it.
@@ -8521,6 +8584,8 @@ impl Host {
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
         let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+        crate::crumbs::sent_all(&h.crumbs, h.number);
+        crate::crumbs::sent(compare_crumbs, h.number);
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
@@ -9099,7 +9164,13 @@ impl Host {
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
+        // What the recordings of the lists that go to the card were, in their
+        // order there, and the compare's, which runs behind them
+        // (`crate::crumbs`; said when they are handed over).
+        let crumbs = crate::crumbs::all(runs.iter().map(|l| &l.crumbs));
+        let mut compare_crumbs = crate::crumbs::Recorded::default();
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
+            compare_crumbs = crate::crumbs::kept(check.as_raw() as usize);
             lists.push(Some(check));
         }
         split.part(4);
@@ -9127,6 +9198,7 @@ impl Host {
                 flown,
                 heaps: heaps_synced,
                 slots: own.as_mut().and_then(card_steps::Taken::slots),
+                crumbs,
             };
             let sent = Sent {
                 number: this_submission,
@@ -9184,6 +9256,8 @@ impl Host {
             if !put_beside.is_empty() {
                 beside::send(&self.device, &self.queue, runs, &put_beside);
             }
+            crate::crumbs::sent_all(&crumbs, this_submission);
+            crate::crumbs::sent(compare_crumbs, this_submission);
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -9240,6 +9314,8 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        crate::crumbs::sent_all(&crumbs, this_submission);
+        crate::crumbs::sent(compare_crumbs, this_submission);
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -9826,6 +9902,7 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        self.crumbs.closing();
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -9975,6 +10052,7 @@ impl HostList {
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
+        self.crumbs.opened();
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         // A list closed and never submitted: the pass may still be writing
@@ -10120,7 +10198,16 @@ impl HostList {
         if let Some((run, _)) = self.indirect_run().as_mut() {
             run.settled = false;
         }
-        if crate::mesh_rest::record(&self.list) {
+        // (Only `draw` records a draw; the bind alone has no crumb.)
+        let draws = crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw;
+        if draws {
+            self.crumbs.op(crate::crumbs::Kind::Ours, 0, crate::crumbs::REST, 0);
+        }
+        let rested = crate::mesh_rest::record(&self.list);
+        if draws {
+            self.crumbs.after();
+        }
+        if rested {
             self.rests.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -10152,7 +10239,9 @@ impl HostList {
             && let Some(held) = held.take()
         {
             self.holding.store(false, Ordering::Relaxed);
+            self.crumbs.op(crate::crumbs::Kind::Indirect, run.pipeline, run.records, run.kind);
             held.record(&self.list, run);
+            self.crumbs.after();
         }
     }
 
@@ -10353,7 +10442,9 @@ impl HostList {
         let Some(plane) = &twin.plane else { return };
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
+        self.crumbs.op(crate::crumbs::Kind::Ours, 0, crate::crumbs::PLANE, 0);
         record_plane_pass(&self.list, &depth.texture, &plane.texture, &twin.plane_views);
+        self.crumbs.after();
         self.settle(plane, UNORDERED_ACCESS);
     }
 
@@ -10765,6 +10856,9 @@ impl HostList {
             if deferred.bound.insert(root.as_raw() as usize) {
                 deferred.kept.push(root.clone().into());
             }
+        }
+        if self.crumbs.on() {
+            crate::crumbs::named(pso.as_raw() as usize, name);
         }
         self.used_pipeline(name);
     }
@@ -13977,6 +14071,9 @@ impl Meter {
         spans::line(frames);
         crate::shadow::back_line(frames);
         submit_split_line(frames);
+        if let Some(crumbs) = crate::crumbs::line() {
+            tracing::info!("{crumbs}");
+        }
         fresh_open_line(frames);
         crate::mesh_rest::line(frames);
         crate::heap_marks::line(frames);

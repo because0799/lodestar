@@ -911,6 +911,9 @@ extern "system" fn removed_reason(_: This) -> HRESULT {
     if let Some(host) = crate::host::host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
+            // (The title may end the process on this answer before a
+            // thread of ours has said where the card stood.)
+            crate::host::log_removal_context();
             return e.code().0;
         }
     }

@@ -698,7 +698,8 @@ const EXTERNAL: u64 = after(17);
 
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
-pub(super) fn put_external(this: This, work: super::External) -> Result<(), super::External> {
+/// The crumb goes with it (`u64::MAX` for none).
+pub(super) fn put_external(this: This, crumb: Option<u32>, work: super::External) -> Result<(), super::External> {
     if !wanted() || !on() {
         return Err(work);
     }
@@ -706,7 +707,8 @@ pub(super) fn put_external(this: This, work: super::External) -> Result<(), supe
     if front.closed || front.recording.is_none() {
         return Err(work);
     }
-    front.put(EXTERNAL, &[Box::into_raw(Box::new(work)) as u64]);
+    let crumb = crumb.map_or(u64::MAX, u64::from);
+    front.put(EXTERNAL, &[Box::into_raw(Box::new(work)) as u64, crumb]);
     Ok(())
 }
 
@@ -968,8 +970,9 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             // SAFETY: made by `put_external`, named once.
             let work = *unsafe { Box::from_raw(w[0] as *mut super::External) };
             // (A recording let go of drops it unrun.)
+            let crumb = w.get(1).and_then(|&c| u32::try_from(c).ok());
             if !skip {
-                super::run_external(list, work);
+                super::run_external(list, crumb, work);
             }
             continue;
         }

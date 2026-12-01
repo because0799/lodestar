@@ -432,7 +432,9 @@ fn clamp_into(
     (ahead, wait): (bool, bool),
 ) -> bool {
     let before = list.indirect_state(dst);
+    list.crumbs.op(crate::crumbs::Kind::Ours, 0, crate::crumbs::CLAMP, spec.2);
     let recorded = record_clamp(c, &list.list, (dst, before), budget, src, count, spec, (ahead, wait));
+    list.crumbs.after();
     if recorded {
         list.indirect_readable(dst);
     }
@@ -636,7 +638,9 @@ pub(crate) fn open_batch(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    list.crumbs.op(crate::crumbs::Kind::Ours, 0, crate::crumbs::CLAMP_BATCH, 0);
     batch::record(c, &list.list, (&dst, before), budget, sources, jobs, wait);
+    list.crumbs.after();
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))

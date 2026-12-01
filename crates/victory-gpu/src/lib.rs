@@ -32,6 +32,8 @@ mod cardmeter;
 pub mod screenshot;
 #[cfg(windows)]
 mod compose;
+#[cfg(windows)]
+mod crumbs;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;

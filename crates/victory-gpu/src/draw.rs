@@ -4783,8 +4783,10 @@ impl State {
             }
         }
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
+        list.crumbs.op(crate::crumbs::Kind::Dispatch, p.pso.as_raw() as usize, x, y.saturating_mul(z));
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        list.crumbs.after();
         // A program of a structure's size is direct (one thread). One bound
         // for an indirect execution is not noted: `place_read` then refuses
         // an answered slot, and the title keeps the answer's maximum.
@@ -5481,7 +5483,7 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", groups[0], 0);
-        let ran = if let Some(([x, y, z], _total)) = grid
+        let ran = if let Some(([x, y, z], total)) = grid
             && mesh_test() != 1
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
@@ -5493,10 +5495,13 @@ impl State {
                     self.mesh_scissor(list, true);
                     #[cfg(feature = "diagnostics")]
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
-                        list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, _total, &self.user);
+                        list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, total, &self.user);
                     }
+                    // (The groups of the grid: the report's count.)
+                    list.crumbs.op(crate::crumbs::Kind::Mesh, self.host_pipeline, total, 0);
                     // SAFETY: an open list with the pipeline bound and a grid within host limits.
                     unsafe { l6.DispatchMesh(x, y, z) };
+                    list.crumbs.after();
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     self.finish_depth_writes(list);
@@ -6164,11 +6169,13 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            list.crumbs.op(crate::crumbs::Kind::Draw, self.host_pipeline, count, instances);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            list.crumbs.after();
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -6354,11 +6361,13 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            list.crumbs.op(crate::crumbs::Kind::Indexed, self.host_pipeline, indices, instances);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            list.crumbs.after();
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             self.finish_depth_writes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -6856,6 +6865,7 @@ impl State {
                 if kind == MESH {
                     self.mesh_scissor(list, true);
                 }
+                list.crumbs.op(crate::crumbs::Kind::Indirect, p.pso.as_raw() as usize, max, kind);
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
                 unsafe {
@@ -6868,6 +6878,7 @@ impl State {
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
+                list.crumbs.after();
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }
