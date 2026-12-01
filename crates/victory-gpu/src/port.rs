@@ -205,7 +205,17 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
 /// a view of ours of the same pages.
 fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
     let Some(stretch) = native_stretch(at as usize, (end - at) as usize) else {
-        return Err((3, format!("not one native-import-eligible stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
+        // With the runs the views show there, so that the log says what scatters it.
+        let (runs, all) = crate::inplace::runs_for_message(at as usize, (end - at) as usize, 12);
+        let runs: Vec<String> = runs.iter().map(|(a, n, s, o)| format!("{a:#x}+{n:#x} section {s:#x} at {o:#x}")).collect();
+        return Err((
+            3,
+            format!(
+                "not one native-import-eligible stretch of a section: {:?}; {all} runs: {}",
+                cover(at as usize, (end - at) as usize),
+                runs.join(", ")
+            ),
+        ));
     };
     // The whole stretch, kept to what may be ported: the next buffer in it
     // finds the region made.

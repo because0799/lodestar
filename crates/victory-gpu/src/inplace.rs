@@ -595,6 +595,37 @@ pub(crate) fn shown_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
     runs
 }
 
+/// For a message: what of `[at, at + len)` the views show as runs of one
+/// section each (views that follow one another in memory and in a section
+/// alike count as one run): up to `most` of them as (address, bytes,
+/// section, offset of the run's first byte in it), and how many there are.
+/// Says why a range is [`Cover::Scattered`] (our port, 2026-12-01: the
+/// title's 174 MB graphics buffer is, in every run without
+/// `VICTORY_PORT_CONSTANTS=1`: the runtime's half of renderer port 1, which
+/// puts those pages in address order, runs only with the switch set, while
+/// this crate's half is on by default).
+pub(crate) fn runs_for_message(at: usize, len: usize, most: usize) -> (Vec<(usize, usize, usize, u64)>, usize) {
+    let end = at.saturating_add(len);
+    let v = views();
+    let first = v.views.range(..=at).next_back();
+    let rest = v.views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
+    let mut runs: Vec<(usize, usize, usize, u64)> = Vec::new();
+    for (&base, &(bytes, section, offset)) in first.into_iter().chain(rest) {
+        let (from, to) = (base.max(at), base.saturating_add(bytes).min(end));
+        if from >= to {
+            continue;
+        }
+        let offset = offset + (from - base) as u64;
+        match runs.last_mut() {
+            Some((run, n, s, o)) if *run + *n == from && *s == section && *o + *n as u64 == offset => *n += to - from,
+            _ => runs.push((from, to - from, section, offset)),
+        }
+    }
+    let all = runs.len();
+    runs.truncate(most);
+    (runs, all)
+}
+
 /// How the views cover `[at, at + len)`.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Cover {
