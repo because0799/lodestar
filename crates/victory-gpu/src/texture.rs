@@ -499,8 +499,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             // SAFETY: an open list and live textures whose formats the
             // host copies into each other ([`direct`]), part for part alike.
             unsafe {
-                list.list
-                    .CopyTextureRegion(&part(to, index), 0, 0, 0, &part(from, index), None);
+                if copy_fits(&part(to, index), &part(from, index)) {
+                    list.list.CopyTextureRegion(&part(to, index), 0, 0, 0, &part(from, index), None);
+                }
             }
         }
         if let Some(before) = before
@@ -528,13 +529,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     unsafe {
         crate::barstat::rb(&list.list, &[crate::host::transition(buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+            if copy_fits(&rows(of_written), &part(from, index)) {
+                list.list.CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+            }
         }
         crate::barstat::rb(&list.list, &[crate::host::transition(buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+            if copy_fits(&part(to, index), &rows(of_read)) {
+                list.list.CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+            }
         }
         crate::barstat::rb(&list.list, &[crate::host::transition(buffer, read, common)]);
     }
@@ -654,6 +657,54 @@ thread_local! {
     /// thread. Each texture kept its own, a second copy in memory of every
     /// write-watched or partly mapped texture ever sampled, for the run.
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Texture copies of ours left out by [`copy_fits`], since the start.
+pub(crate) static COPIES_UNFIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the subresources a texture copy names exist in the host
+/// textures it names (a location in a buffer, a placed footprint, is not
+/// looked at). One that does not is said (the first ones) and counted, and
+/// the caller leaves the copy out: recorded, the host would say nothing
+/// until the list is closed, and then only that the list holds an invalid
+/// command; the list and the run are lost (2026-12-01, at one instant of
+/// the opening cutscene, in a list of the title's with copies and uploads
+/// and no draw). A host copy of a placed texture may be replaced by one
+/// that holds other levels (`crate::resource::want_level`) between the
+/// moment a staging buffer was laid out for it and the copy.
+pub(crate) fn copy_fits(to: &D3D12_TEXTURE_COPY_LOCATION, from: &D3D12_TEXTURE_COPY_LOCATION) -> bool {
+    for (side, at) in [("destination", to), ("source", from)] {
+        if at.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX {
+            continue;
+        }
+        let Some(resource) = (*at.pResource).as_ref() else {
+            continue;
+        };
+        // SAFETY: a live resource of the caller's; the location names a subresource.
+        let (d, sub) = unsafe { (resource.GetDesc(), at.Anonymous.SubresourceIndex) };
+        let levels = u32::from(d.MipLevels).max(1);
+        let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
+        // (Depth formats with a stencil plane have two planes.)
+        let planes = if matches!(d.Format.0, 19..=22 | 44..=47) { 2 } else { 1 };
+        if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || sub >= levels * layers * planes {
+            let n = COPIES_UNFIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 32 || n.is_power_of_two() {
+                tracing::warn!(
+                    n,
+                    side,
+                    subresource = sub,
+                    width = d.Width,
+                    height = d.Height,
+                    format = d.Format.0,
+                    levels,
+                    layers,
+                    "a texture copy of ours names a subresource its host texture has not: left out (its list would not have closed)"
+                );
+            }
+            return false;
+        }
+    }
+    true
 }
 
 /// The largest read a thread's own buffer ([`READ`]) serves; a larger one
@@ -996,14 +1047,18 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
         for &(sf, _, a, _) in &parts {
             let into = location(&buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: a });
             let out = location(from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sf });
-            list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None);
+            if copy_fits(&into, &out) {
+                list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None);
+            }
         }
         let barrier = crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
         list.list.ResourceBarrier(&[barrier]);
         for &(_, st, _, b) in &parts {
             let into = location(to, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: st });
             let out = location(&buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: b });
-            list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None);
+            if copy_fits(&into, &out) {
+                list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None);
+            }
         }
     }
     true
@@ -1533,7 +1588,9 @@ impl PreludeUpload {
                 },
             };
             // SAFETY: an open list; both locations name live resources.
+            if copy_fits(&to, &from) {
             unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
         }
     }
 }
@@ -1616,7 +1673,9 @@ fn record_upload(
             },
         };
         // SAFETY: an open list; both locations name live resources.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        if copy_fits(&to, &from) {
+            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
     }
     if guarded {
         // SAFETY: an open list; no predicate from here on (the title's lists
@@ -1867,7 +1926,9 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
         };
         // SAFETY: an open list; both locations name live resources.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        if copy_fits(&to, &from) {
+            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
     }
 }
 
@@ -1999,7 +2060,9 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
             };
             // SAFETY: an open list; both locations name live resources.
+            if copy_fits(&to, &from) {
             unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
         }
     }
     // A new level without its zeros gets no tiles from this list: the
