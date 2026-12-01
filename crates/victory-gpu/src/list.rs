@@ -2069,6 +2069,18 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    // The source's subresource as its host copy numbers it ([`host_sub`]),
+    // and the texels inside both the source and the footprint: a copy the
+    // host refuses is said only when the list is closed, and the list is
+    // lost ([`copy_refusal`]). Before anything is made or changed for it.
+    let (first, held) = held_levels(src.resource, texture);
+    let sub = host_sub(src.footprint.offset as u32, first, held).ok_or("a level the source's host copy does not hold")?;
+    let extent = copy_extent(texture, sub).map_err(|_| "a subresource the source's host copy does not have")?;
+    // SAFETY: the title's box, if any.
+    let cut = (!source_box.is_null()).then(|| unsafe { *source_box });
+    if region_refusal(dst.footprint.texels(), extent, [0, 0, 0], cut).is_some() {
+        return Err("texels outside the source or the footprint");
+    }
     let buffer = host.read_back(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
@@ -2079,6 +2091,7 @@ fn read_back(
     ensure_state(list, src.resource, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
+    from.footprint.offset = u64::from(sub);
     let mut to = dst;
     to.resource = buffer.resource().as_raw().cast_const().cast();
     to.footprint = footprint;
@@ -2143,6 +2156,27 @@ extern "system" fn resolve(
         if unlike(dst, src) {
             return;
         }
+        // The subresources as the host copies number them ([`host_sub`]): a
+        // copy that holds only the levels from one on has other numbers, and
+        // one the host does not have is said only when the list is closed
+        // ([`copy_refusal`]). Left out and said, before anything is changed
+        // for it.
+        let ((to_first, to_held), (from_first, from_held)) = (held_levels(dst, to), held_levels(src, from));
+        let (Some(to_sub), Some(from_sub)) = (host_sub(dst_sub, to_first, to_held), host_sub(src_sub, from_first, from_held)) else {
+            copy_left_out("a resolve names a level a host copy does not hold", dst, src);
+            return;
+        };
+        let (into, out_of) = match (copy_extent(to, to_sub), copy_extent(from, from_sub)) {
+            (Ok(into), Ok(out_of)) => (into, out_of),
+            (Err(why), _) => {
+                copy_left_out(&format!("a resolve's destination is {why}"), dst, src);
+                return;
+            }
+            (_, Err(why)) => {
+                copy_left_out(&format!("a resolve's source is {why}"), dst, src);
+                return;
+            }
+        };
         // Depth textures shaders also write: what they wrote, first.
         list.twin_use(dst, false, true);
         list.twin_use(src, false, false);
@@ -2154,28 +2188,29 @@ extern "system" fn resolve(
         crate::texture::host_write_listed(list, dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
-        // SAFETY: an open list and live textures; the region is inside both.
+        // SAFETY: an open list and live textures; the subresources are the
+        // host's own and the region is inside both.
         unsafe {
-            let (a, b) = (to.GetDesc(), from.GetDesc());
+            let a = to.GetDesc();
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
+            if (into[0], into[1]) == (out_of[0], out_of[1]) {
                 list.list
-                    .ResolveSubresource(to, dst_sub, from, src_sub, format);
+                    .ResolveSubresource(to, to_sub, from, from_sub, format);
             } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
                     top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
+                    right: into[0].min(out_of[0]) as i32,
+                    bottom: into[1].min(out_of[1]) as i32,
                 };
                 list1.ResolveSubresourceRegion(
                     to,
-                    dst_sub,
+                    to_sub,
                     0,
                     0,
                     from,
-                    src_sub,
+                    from_sub,
                     Some(&rect),
                     format,
                     D3D12_RESOLVE_MODE_AVERAGE,
@@ -4286,6 +4321,23 @@ mod tests {
         assert!(region_refusal([16, 16, 1], [16, 16, 1], [0, 0, 0], Some([8, 8, 0, 8, 8, 1])).is_none());
         // A slice past a volume's depth.
         assert!(region_refusal([32, 32, 4], [32, 32, 8], [0, 0, 0], None).is_some());
+        // A read back, the destination a footprint of the title's buffer: the
+        // two small targets the title reads every frame fit theirs (a
+        // footprint that says no depth has one slice), a level larger than
+        // the footprint does not, and a box of the footprint's size out of it
+        // does.
+        let footprint = |width: u32, height: u32, depth: u32| {
+            // SAFETY: plain numbers; every bit pattern is a footprint.
+            let mut f: crate::resource::PlacedFootprint = unsafe { std::mem::zeroed() };
+            // SAFETY: the footprint is offset (8 bytes), format, width, height, depth, pitch (4 each).
+            unsafe { (&raw mut f).cast::<u32>().add(3).copy_from_nonoverlapping([width, height, depth].as_ptr(), 3) };
+            f.texels()
+        };
+        assert_eq!(footprint(5, 1, 0), [5, 1, 1]);
+        assert!(region_refusal(footprint(5, 1, 0), [5, 1, 1], [0, 0, 0], None).is_none());
+        assert!(region_refusal(footprint(1, 1, 1), [1, 1, 1], [0, 0, 0], None).is_none());
+        assert!(region_refusal(footprint(5, 1, 1), [64, 64, 1], [0, 0, 0], None).is_some());
+        assert!(region_refusal(footprint(5, 1, 1), [64, 64, 1], [0, 0, 0], Some([8, 8, 0, 13, 9, 1])).is_none());
     }
 
     /// The title's subresource numbers in a host copy that holds only the

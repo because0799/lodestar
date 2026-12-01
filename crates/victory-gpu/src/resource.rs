@@ -812,6 +812,11 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    /// Its texels: width, height, and depth (at least one slice).
+    pub(crate) fn texels(&self) -> [u64; 3] {
+        [u64::from(self.width), u64::from(self.height), u64::from(self.depth.max(1))]
+    }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
