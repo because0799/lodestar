@@ -1332,6 +1332,126 @@ extern "system" fn copy_buffer_region(
     let _ = (this, dst, dst_offset, src, src_offset, len);
 }
 
+/// The planes a host texture of `format` has (its subresources are levels x
+/// layers x planes): two for the depth formats with a stencil plane.
+#[cfg(windows)]
+fn format_planes(format: i32) -> u32 {
+    // R32G8X24 and R24G8, typeless and typed, and their plane views.
+    if matches!(format, 19..=22 | 44..=47) { 2 } else { 1 }
+}
+
+/// The texels of subresource `sub` of host texture `texture` (width, height,
+/// depth), or what is wrong with naming it.
+#[cfg(windows)]
+fn copy_extent(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, sub: u32) -> Result<[u64; 3], String> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    let levels = u32::from(d.MipLevels).max(1);
+    let volume = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let layers = if volume { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
+    let planes = format_planes(d.Format.0);
+    if sub >= levels * layers * planes {
+        return Err(format!(
+            "subresource {sub} of a host texture {}x{} format {} with {levels} levels x {layers} layers x {planes} planes",
+            d.Width, d.Height, d.Format.0
+        ));
+    }
+    let level = sub % levels;
+    let depth = if volume { (u64::from(d.DepthOrArraySize) >> level).max(1) } else { 1 };
+    Ok([(d.Width >> level).max(1), (u64::from(d.Height) >> level).max(1), depth])
+}
+
+/// Why the host would refuse a copy into subresource `to_sub` of `to` at
+/// `at`, out of subresource `from.1` of texture `from.0` (none: out of a
+/// buffer's footprint, whose size is not looked at) cut by `source_box`;
+/// `None`: nothing wrong seen.
+///
+/// The host says of a refused copy only that the list holds an invalid
+/// command, when the list is closed, and the list is lost with the title's
+/// frame (and the run: "a host command list did not close", four runs on
+/// 2026-12-01, each at the same instant of the opening cutscene, in a list
+/// of the title's that held copies and no draw). A host copy of a placed
+/// texture may hold fewer levels than the title's texture
+/// (`crate::resource::HostTexture::base`), and the title's subresource
+/// numbers then name other levels of it, or none.
+/// Extents are taken up to the next multiple of 4: a block-compressed level
+/// smaller than a block is copied as a whole block.
+#[cfg(windows)]
+fn copy_refusal(
+    to: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    to_sub: u32,
+    at: (u32, u32, u32),
+    from: Option<(&windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>,
+    source_box: Option<&windows::Win32::Graphics::Direct3D12::D3D12_BOX>,
+) -> Option<String> {
+    let into = match copy_extent(to, to_sub) {
+        Ok(extent) => extent,
+        Err(why) => return Some(format!("the destination is {why}")),
+    };
+    let (texture, sub) = from?;
+    let out_of = match copy_extent(texture, sub) {
+        Ok(extent) => extent,
+        Err(why) => return Some(format!("the source is {why}")),
+    };
+    let cut = source_box.map(|b| [b.left, b.top, b.front, b.right, b.bottom, b.back]);
+    region_refusal(into, out_of, [at.0, at.1, at.2], cut).map(|why| format!("{why} (destination subresource {to_sub}, source subresource {sub})"))
+}
+
+/// [`copy_refusal`]'s arithmetic: texels `out_of` (the source subresource's
+/// width, height, depth), cut by `cut` (left, top, front, right, bottom,
+/// back), into a subresource of `into` texels at `at`.
+#[cfg(windows)]
+fn region_refusal(into: [u64; 3], out_of: [u64; 3], at: [u32; 3], cut: Option<[u32; 6]>) -> Option<String> {
+    let up = |texels: u64| texels.next_multiple_of(4);
+    let size = match cut {
+        Some([left, top, front, right, bottom, back]) => {
+            // (An empty box is the host's to judge: it copies nothing.)
+            if right <= left || bottom <= top || back <= front {
+                return None;
+            }
+            if u64::from(right) > up(out_of[0]) || u64::from(bottom) > up(out_of[1]) || u64::from(back) > out_of[2] {
+                return Some(format!(
+                    "the box {left}..{right} x {top}..{bottom} x {front}..{back} lies outside a source of {} x {} x {}",
+                    out_of[0], out_of[1], out_of[2]
+                ));
+            }
+            [u64::from(right - left), u64::from(bottom - top), u64::from(back - front)]
+        }
+        None => out_of,
+    };
+    if u64::from(at[0]) + size[0] > up(into[0]) || u64::from(at[1]) + size[1] > up(into[1]) || u64::from(at[2]) + size[2] > into[2] {
+        return Some(format!(
+            "{} x {} x {} texels at {},{},{} do not fit a destination of {} x {} x {}",
+            size[0], size[1], size[2], at[0], at[1], at[2], into[0], into[1], into[2]
+        ));
+    }
+    None
+}
+
+/// A copy of the title's that [`copy_refusal`] turned down is left out:
+/// said for the first ones and counted ([`COPIES_REFUSED`]).
+#[cfg(windows)]
+fn copy_left_out(why: &str, dst: This, src: This) {
+    let n = COPIES_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 32 || n.is_power_of_two() {
+        let base = |r: This| crate::resource::made_copy(r).map(|copy| copy.base);
+        tracing::warn!(
+            n,
+            why,
+            ?dst,
+            ?src,
+            dst_first_level = ?base(dst),
+            src_first_level = ?base(src),
+            "a texture copy of the title's that the host would refuse is left out (its list would not have closed)"
+        );
+    }
+}
+
+/// Copies of the title's left out by [`copy_left_out`], since the start.
+#[cfg(windows)]
+pub(crate) static COPIES_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether one of two resources is a target in a stand-in format and the
 /// other is not ([`crate::resource::target_format`]): their texels differ
 /// in size, so the host cannot copy between them (logged once).
@@ -1442,6 +1562,23 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                         "a copy between two title textures that share one host texture is left out: the first one"
                     );
                 });
+                return;
+            }
+            // A whole copy needs two textures of one shape; the host copies
+            // of two placed textures may hold different levels.
+            // SAFETY: live resources.
+            let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
+            if (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.SampleDesc.Count)
+                != (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.SampleDesc.Count)
+            {
+                copy_left_out(
+                    &format!(
+                        "a whole copy between host textures that are not alike: {}x{}x{} with {} levels into {}x{}x{} with {}",
+                        b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels
+                    ),
+                    dst,
+                    src,
+                );
                 return;
             }
             ensure_state(list, dst, COPY_DEST);
@@ -1680,10 +1817,24 @@ extern "system" fn copy_texture_region(
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
         }
+        let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+        // What the host would refuse is left out here, where it can be said
+        // what it is ([`copy_refusal`]).
+        if dst.kind != FOOTPRINT {
+            let source = (src.kind != FOOTPRINT)
+                .then(|| crate::resource::host_resource(src.resource))
+                .flatten()
+                .map(|texture| (texture, src.footprint.offset as u32));
+            // SAFETY: the title's box, if any.
+            let cut = host_box.map(|b| unsafe { &*b });
+            if let Some(why) = copy_refusal(to, dst.footprint.offset as u32, (x, y, z), source, cut) {
+                copy_left_out(&why, dst.resource, src.resource);
+                return;
+            }
+        }
         ensure_state(list, dst.resource, COPY_DEST);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
-        let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         #[cfg(feature = "diagnostics")]
         {
             let text = || {
@@ -3992,6 +4143,32 @@ const _: () = assert!(object::slots(&NEWER_THIN_FUNCTIONS) >= object::console_sl
 
 #[cfg(test)]
 mod tests {
+    /// A copy the host would refuse is seen before it is recorded: a box
+    /// outside its source, texels that do not fit the destination. Levels
+    /// smaller than a compressed block count as a whole block, and an empty
+    /// box is left to the host.
+    #[cfg(windows)]
+    #[test]
+    fn copies_the_host_would_refuse_are_seen() {
+        use super::region_refusal;
+        // A whole level into one of the same size.
+        assert!(region_refusal([256, 256, 1], [256, 256, 1], [0, 0, 0], None).is_none());
+        // The title's numbers named a larger level of the host copy than the one meant: it does not fit.
+        assert!(region_refusal([64, 64, 1], [128, 128, 1], [0, 0, 0], None).is_some());
+        // A box inside its source, placed inside the destination.
+        assert!(region_refusal([2048, 2048, 1], [256, 256, 1], [1024, 512, 0], Some([0, 0, 0, 256, 256, 1])).is_none());
+        // The box asks for more than the source level holds.
+        assert!(region_refusal([2048, 2048, 1], [128, 128, 1], [0, 0, 0], Some([0, 0, 0, 256, 256, 1])).is_some());
+        // The texels run past the destination's edge.
+        assert!(region_refusal([2048, 2048, 1], [256, 256, 1], [1900, 0, 0], Some([0, 0, 0, 256, 256, 1])).is_some());
+        // A 2 x 2 level of a block-compressed texture is copied as one block of 4 x 4.
+        assert!(region_refusal([2, 2, 1], [2, 2, 1], [0, 0, 0], Some([0, 0, 0, 4, 4, 1])).is_none());
+        // An empty box: the host's to judge.
+        assert!(region_refusal([16, 16, 1], [16, 16, 1], [0, 0, 0], Some([8, 8, 0, 8, 8, 1])).is_none());
+        // A slice past a volume's depth.
+        assert!(region_refusal([32, 32, 4], [32, 32, 8], [0, 0, 0], None).is_some());
+    }
+
     use super::*;
     use crate::object::slot;
 
