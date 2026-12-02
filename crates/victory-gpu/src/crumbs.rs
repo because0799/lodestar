@@ -1178,7 +1178,7 @@ mod tests {
                     sent.push(Sent { slot: rnd(4) as u16, ..s(list, first, last, u64::from(rnd(3))) });
                 }
             }
-            let word = |r: u32| if ops.is_empty() || r % 5 == 0 { r } else { ops[r as usize % ops.len()].serial };
+            let word = |r: u32| if ops.is_empty() || r.is_multiple_of(5) { r } else { ops[r as usize % ops.len()].serial };
             let words: Vec<(u16, [u32; WORDS])> = (0..4).map(|slot| (slot, std::array::from_fn(|_| word(rnd(100))))).collect();
             let text = say(rnd(2) == 0, &words, &ops, &sent);
             assert!(text.starts_with("crumbs"), "{text}");

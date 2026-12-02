@@ -343,7 +343,7 @@ pub(crate) fn census_line() -> Option<String> {
         (b.live.len(), b.live.values().map(|e| e.size).sum::<u64>())
     });
     let mut kinds: Vec<(String, (u64, u64, u64))> = kinds.into_iter().collect();
-    kinds.sort_unstable_by(|a, b| b.1.1.cmp(&a.1.1));
+    kinds.sort_unstable_by_key(|a| std::cmp::Reverse(a.1.1));
     let mut text = format!(
         "memory, host objects in the book by kind (VICTORY_D3D12_DRED or VICTORY_SLOT_CHECK keeps the book): {objects} alive, \
          {} MB; the kinds that hold most:",
