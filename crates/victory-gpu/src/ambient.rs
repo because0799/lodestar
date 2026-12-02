@@ -1836,7 +1836,7 @@ mod tests {
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
         // The see-through layer's filter, and not the other filters of the probes.
-        assert_eq!(role(b"indirect_light_probes:CS_SpatialFilterAlpha_08e7839f_Wrapped"), Some(Role::Probes));
+        assert_eq!(role(b"indirect_light_probes:CS_SpatialFilterAlpha_1a2b3c4d_Wrapped"), Some(Role::Probes));
         assert_eq!(role(b"indirect_light_probes:CS_VarianceFilterAlpha_1a2b3c4d"), None);
         assert_eq!(role(b"indirect_light_probes:CS_IrradianceCache_SpatialFilter_1a2b3c4d"), None);
         assert_eq!(role(b"sr_denoising:CS_SpatialFilter_1a2b3c4d"), None);

@@ -2494,7 +2494,7 @@ fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
 /// against a line of 13,047 ("no room, new textures wait") from the first
 /// room on with ray tracing, and that state alone made the sweeps behind
 /// flights come every 1.5 s (`Host::sweep_every_ms`): a frame of 110 to
-/// 140 ms in two of every three seconds (2026-12-01, log_fr2_next_rt).
+/// 140 ms in two of every three seconds (2026-12-01, a run with ray tracing).
 #[cfg(any(windows, test))]
 fn targets_kept_from_peak(most: u64, targets: u64, peak: u64, still_ms: u64, settle: u64) -> u64 {
     /// Room for targets to grow into while they are still being made.
@@ -3755,7 +3755,7 @@ fn slot_backoff() -> bool {
 /// the descriptor heaps which slots show them. In the first room with ray
 /// tracing every sweep made one, each 1.5 s, and none let anything go: of
 /// 57,976 idle-looking copies 26,243 were shown by slots that shaders pick by
-/// index, the rest by tables drawn lately (2026-12-01, log_tr9_base).
+/// index, the rest by tables drawn lately (2026-12-01).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn slot_wait_after(went: u64, waited: u64, over_budget: bool) -> u64 {
     if went > 0 {
@@ -3824,7 +3824,7 @@ fn held_part() -> usize {
 /// in the first room with ray tracing there were 58,000 such copies, and
 /// every look, each 1.5 s on the submitting thread, sorted them, locked each
 /// and asked its host texture who holds it: 22 ms a look, 56 at most, to let
-/// go of next to nothing (2026-12-01, log_fr2_next_rt; the older rule under
+/// go of next to nothing (2026-12-01; the older rule under
 /// the line took 3.5).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn held_part_next(part: usize, all: usize, looked: usize, went: usize) -> usize {
