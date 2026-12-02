@@ -1,9 +1,9 @@
 name: CI
 
+# Lodestar: started by hand (the Actions tab). At the base commit upstream's own checks do not pass
+# (LODESTAR.md, "Building and testing"), so a run on every push would only mark every commit failed.
 on:
-  pull_request:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read

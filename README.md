@@ -1,3 +1,15 @@
+> **This is Lodestar**, a fork of VIctory on NVIDIA taken at its commit `41adb551`: memory and steady
+> frames on a PC with a 16 GB card. What it changes, what a run showed for each change and what is still
+> open: [LODESTAR.md](LODESTAR.md).
+>
+> Everything below is upstream's README. How to run it and the settings apply here; its measurements
+> and "Where it stands" are upstream's (this fork's are in LODESTAR.md). One difference: **its release
+> download and its `git clone` line fetch upstream's program, not this fork's.** To run Lodestar, clone
+> this repository instead, `cd` into its folder and follow "Building it yourself instead" from the
+> `.\Get-NVIDIA-DLSS.cmd` line on (the first start builds the layer), or build it by hand with
+> `cargo build --release -p victory` and use `target\release\victory.exe`. A problem seen with this
+> fork belongs in this repository's issues, not in upstream's.
+
 # VIctory on NVIDIA
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
